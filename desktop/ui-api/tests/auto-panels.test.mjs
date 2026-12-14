@@ -24,11 +24,12 @@ import{HealthDashboard,TopicPanel}from${JSON.stringify(path.join(ui, 'src/health
 import{PersonaPanel}from${JSON.stringify(path.join(ui, 'src/watch-persona.jsx'))};
 import{TaskBudgetPanel}from${JSON.stringify(path.join(ui, 'src/task-budget.jsx'))};
 const api=async(route,body)=>{const response=await fetch(route,{method:body===undefined?'GET':'POST',headers:{'content-type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})});const value=await response.json();if(!response.ok)throw Object.assign(new Error(value.error),{status:response.status});return value;};
-function Harness(){const[state,setState]=useState(null),[connected,setConnected]=useState(true),[health,setHealth]=useState(true);useEffect(()=>{let alive=true;const refresh=()=>void fetch('/fixture').then(r=>r.json()).then(value=>{if(alive)setState(value)});refresh();const timer=setInterval(refresh,150);window.__connected=setConnected;window.__health=setHealth;return()=>{alive=false;clearInterval(timer)}},[]);if(!state)return null;const props={connected,api,run:(_key,action)=>action(),busy:new Set()};return <><h1 tabIndex="0">合成独立面板</h1><ViewingModePanel {...props} state={state.mode}/><CommentsPanel {...props} state={state.comments}/><TopicPanel {...props} state={state.topic} active={false}/><TaskBudgetPanel {...props} state={state.limits} operationActive={false}/><PersonaPanel {...props} snapshot={state.persona} onSnapshot={persona=>setState(old=>({...old,persona}))} watchState={{status:'stopped'}} watchReady={connected}/>{health&&<HealthDashboard {...props}/>}</>};createRoot(document.getElementById('root')).render(<Harness/>);`;
+function Harness(){const[state,setState]=useState(null),[connected,setConnected]=useState(true),[health,setHealth]=useState(true);useEffect(()=>{let alive=true;const refresh=()=>void fetch('/fixture').then(r=>r.json()).then(value=>{if(alive)setState(value)});refresh();const timer=setInterval(refresh,150);window.__connected=setConnected;window.__health=setHealth;return()=>{alive=false;clearInterval(timer)}},[]);if(!state)return null;const props={connected,api,run:(_key,action)=>action(),busy:new Set()};return <><h1 tabIndex="0">合成独立面板</h1><ViewingModePanel {...props} state={state.mode}/><CommentsPanel {...props} state={state.comments} reactions={state.reactions}/><TopicPanel {...props} state={state.topic} active={false}/><TaskBudgetPanel {...props} state={state.limits} operationActive={false}/><PersonaPanel {...props} snapshot={state.persona} onSnapshot={persona=>setState(old=>({...old,persona}))} watchState={{status:'stopped'}} watchReady={connected}/>{health&&<HealthDashboard {...props}/>}</>};createRoot(document.getElementById('root')).render(<Harness/>);`;
   await desktopRequire('esbuild').build({ stdin: { contents: entry, resolveDir: directory, loader: 'jsx' }, outfile: path.join(directory, 'app.js'), bundle: true, format: 'esm', platform: 'browser', jsx: 'automatic', alias: { '@dsh/primitives': primitives, ...Object.fromEntries(['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom', 'react-dom/client'].map(name => [name, local.resolve(name)])) }, define: { 'process.env.NODE_ENV': '"production"' } });
   const calls = [], errors = [], held = { comments: null, persona: null, usage: null }; let holdComment = false, holdPersona = false, holdUsage = false, rejectPersona = false, activeUsage = 0, maxUsage = 0, usageReads = 0, personaVersion = 1;
   const value = {
     mode: { protocol: 'watch-mode-v1', silent: false },
+    reactions: { protocol: 'video-reactions-v1', policy: { like: false, favorite: true }, needsReview: [{ operationId: 'test-like', action: 'like', videoId: '12345' }] },
     comments: { protocol: 'autonomous-comments-v1', enabled: false, policy: { enabled: false, dailyLimit: 3, perSessionLimit: 1 }, daily: { attempts: 0 }, needsReview: [] },
     topic: { mode: 'recommend', topics: [], exclude: [] },
     limits: { policy: { maxSteps: 20, maxToolCalls: 20, timeoutSeconds: 180 }, hardLimits: { maxSteps: { minimum: 1, maximum: 10000 }, maxToolCalls: { minimum: 1, maximum: 10000 }, timeoutSeconds: { minimum: 1, maximum: 604800 } } },
@@ -52,6 +53,7 @@ function Harness(){const[state,setState]=useState(null),[connected,setConnected]
       let raw = ''; for await (const chunk of request) raw += chunk;
       const input = raw ? JSON.parse(raw) : undefined; calls.push({ route, input });
       if (route === '/api/mode/configure') { value.mode = { ...value.mode, ...input }; return reply(value.mode); }
+      if (route === '/api/reactions/resolve') { value.reactions.needsReview = []; return reply(value.reactions); }
       if (route === '/api/comments/configure') { value.comments.policy = { ...value.comments.policy, ...input }; value.comments.enabled = value.comments.policy.enabled; const result = structuredClone(value.comments); if (holdComment) { holdComment = false; held.comments = () => reply(result); return; } return reply(result); }
       if (route === '/api/watch/options') { value.topic = input; return reply({ policy: input }); }
       if (route === '/api/task/limits') { value.limits.policy = input; return reply(value.limits); }
@@ -73,6 +75,9 @@ function Harness(){const[state,setState]=useState(null),[connected,setConnected]
   const until = async check => { const end = Date.now() + 8000; while (!check()) { if (Date.now() > end) throw new Error('合成状态等待超时。'); await new Promise(resolve => setTimeout(resolve, 15)); } };
   assert.equal(await page.getByRole('button', { name: /^保存/ }).count(), 0);
   await page.getByRole('switch', { name: '静默观看', exact: true }).click(); await until(() => value.mode.silent);
+  await page.getByRole('button', { name: '未点赞', exact: true }).click({ timeout: 6000 });
+  await until(() => value.reactions.needsReview.length === 0);
+  assert.deepEqual(calls.filter(c => c.route === '/api/reactions/resolve').map(c => c.input), [{ operationId: 'test-like', outcome: 'not-sent' }]);
   await page.getByRole('switch', { name: '允许自主发布评论' }).click(); await until(() => value.comments.enabled);
   const daily = page.getByRole('spinbutton', { name: '评论每日尝试上限' });
   holdComment = true; await daily.fill('5'); await until(() => held.comments);

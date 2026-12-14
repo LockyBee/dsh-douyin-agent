@@ -91,10 +91,16 @@ export function readForwardPanelDom({ markedId, includeOffscreen = false } = {})
       const isGroup = types.size === 1 ? [...types][0] : null;
       const userId = id(own(user, 'uid')), buttonUserId = id(button?.getAttribute('data-userid')), badgeUid = id(own(badge, 'uid'));
       const identity = { secUid: id(own(user, 'sec_uid')), userId, groupId: id(own(user, 'groupId')), conversationId: id(own(user, 'conversationId')), conversationShortId: id(own(badge, 'conversationShortId')) || id(own(user, 'conversationShortId')) };
+      const userShort = id(own(user, 'conversationShortId')), badgeShort = id(own(badge, 'conversationShortId'));
+      const shortConflict = Boolean(userShort && badgeShort && userShort !== badgeShort);
+      // 推荐页群分享行只给短号。仅在群类型、短号、行和按钮目标一致时与聊天页会话号精确比对。
+      if (isGroup && own(user, 'type') === 2 && userShort && !shortConflict && userShort === userId && userId === buttonUserId &&
+          (!badgeUid || badgeUid === userId) && !identity.conversationId && !identity.groupId &&
+          !row.hasAttribute('data-conversation-id') && !row.hasAttribute('data-conversation-short-id')) identity.conversationId = userShort;
       const images = [...(group?.querySelectorAll('img') ?? [])].map(image => image.getAttribute('src')).filter(Boolean).sort();
       rows.push({ panelIndex, rowIndex, displayName: row.querySelector('.EnYt_IKl,[data-e2e="share-friend-name"],[data-e2e="share-group-name"]')?.textContent.trim() ?? '',
         nativeId: id(row.getAttribute('data-conversation-id')) || id(row.getAttribute('data-conversation-short-id')), identity, buttonTargetId: buttonUserId,
-        identityConflict: types.size !== 1 || Boolean(buttonUserId && !userId || userId && (buttonUserId !== userId || badgeUid && badgeUid !== userId)), sendTargetVerified: Boolean(userId ? buttonUserId === userId && (!badgeUid || badgeUid === userId) : !buttonUserId && (row.getAttribute('data-conversation-id') || row.getAttribute('data-conversation-short-id'))),
+        identityConflict: types.size !== 1 || shortConflict || Boolean(buttonUserId && !userId || userId && (buttonUserId !== userId || badgeUid && badgeUid !== userId)), sendTargetVerified: Boolean(userId ? buttonUserId === userId && (!badgeUid || badgeUid === userId) : !buttonUserId && (row.getAttribute('data-conversation-id') || row.getAttribute('data-conversation-short-id'))),
         isGroup, conversationType: isGroup === true ? 'group' : isGroup === false ? 'direct' : 'unknown',
         avatar: isGroup && images.length ? `group-avatar:${JSON.stringify(images)}` : isGroup && group ? 'group-marker' : row.querySelector('img')?.getAttribute('src') ?? '', sendLabel: button?.textContent.trim() ?? '',
         disabled: !button || button.hasAttribute('disabled') || button.getAttribute('aria-disabled') === 'true' });

@@ -50,6 +50,7 @@ test('等待消息入口时转到验证中间页，返回验证状态且保持�
   const locator = page.locator.bind(page);
   let clicks = 0;
   page.locator = selector => selector === '[data-e2e="im-entry"]' ? {
+    filter(options) { assert.deepEqual(options, { visible: true }); return this; },
     waitFor: async () => {
       await page.setContent('<title>验证码中间页</title><main></main>');
       throw new Error('合成消息入口超时');

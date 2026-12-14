@@ -262,3 +262,33 @@ test('自动补答：有完整证据但无archiveId的旧档只由worker分配�
 test('自动补答：同来信多份无archiveId旧档迁移后仅发送一次并覆盖对应审计',async t=>{
  const f=await fixture(t),duplicate=structuredClone(f.mark().unanswered[0]);delete f.mark().unanswered[0].archiveId;delete duplicate.archiveId;duplicate.phase='stopped-before-send';f.mark().unanswered.push(duplicate);const evidence=f.mark().unanswered.map(record=>structuredClone(record.recoveryEvidence));f.service.persist();await f.service.poll();assert.equal(f.sent.length,1);assert.equal(new Set(f.mark().unanswered.map(record=>record.archiveId)).size,2);assert.ok(f.mark().unanswered.every(record=>record.autoHandled===true));assert.deepEqual(f.mark().unanswered.map(record=>record.recoveryEvidence),evidence);
 });
+
+test('隔天以前的未发待答保留人工查看，不再生成和发送，也不伪造已处理',async t=>{
+  const f=await fixture(t,{group:false});
+  const record=f.mark().unanswered[0];
+  record.at=record.skippedAt=new Date(Date.now()-48*3600000).toISOString();
+  f.service.persist();
+  await f.service.poll();
+  assert.equal(f.sent.length,0);
+  assert.equal(f.requests.length,0);
+  assert.equal(f.service.state().recovery.autoPendingCount,0);
+  assert.equal(f.service.state().recovery.waitingEvidenceCount,0);
+  assert.equal(f.service.unanswered().count,1);
+  assert.match(f.service.unanswered().items[0].reason,/已归档/);
+  assert.equal(record.autoHandledAt,undefined);
+  assert.equal(record.handledByUserAt,undefined);
+});
+
+test('过了一天仍无法确定是否发出的消息继续核对回执，不能归档为未发',async t=>{
+  const f=await fixture(t,{group:false});
+  const record=f.mark().unanswered[0];
+  record.at=record.skippedAt=new Date(Date.now()-48*3600000).toISOString();
+  record.phase='delivery-uncertain';
+  record.recoveryEvidence.beforeDispatch=false;
+  f.service.persist();
+  await f.service.poll();
+  assert.equal(f.sent.length,0);
+  assert.equal(f.requests.length,0);
+  assert.equal(f.service.autoRecords(f.mark()).length,1);
+  assert.doesNotMatch(f.service.unanswered().items[0].reason,/已归档/);
+});

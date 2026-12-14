@@ -32,15 +32,29 @@ function fixture(t) {
   const paths = { stateDir: path.join(root, 'state'), memoryDir: path.join(root, 'memory'), browserControlDir: path.join(root, 'control'), browserProfileDir: path.join(root, 'profile') };
   fs.mkdirSync(paths.browserControlDir);
   const now = Date.UTC(2026, 9, 28, 5), file = path.join(paths.browserControlDir, 'browser.json');
-  const report = host => {
+  const report = (host, installation = { installed: true, version: '106.0.1370.52', channel: 'msedge' }) => {
     if (host) fs.writeFileSync(file, JSON.stringify(host));
     return runDiagnostics({ source: 'api', modelConfigured: true, paths, now: () => now, nodeResolver: () => process.execPath,
-      probeNode: async () => ({ stdout: '22.13.0' }), probeBrowserInstallation: async () => ({ installed: true, version: '106.0.1370.52', channel: 'msedge' }),
+      probeNode: async () => ({ stdout: '22.13.0' }), probeBrowserInstallation: async () => installation,
       videoLimits: { state: () => ({ allowed: false }) }, optionsService: { state: () => ({ policy: {} }) } });
   };
   const failed = extra => ({ pid: 2147483647, ready: false, profile: paths.browserProfileDir, launchFailure: { code: 'EDGE_VERSION_INCOMPATIBLE', message: '协议不兼容 C:\\Users\\private\\msedge.exe', details: 'token=synthetic-secret https://synthetic.invalid/private', browserVersion: '106.0.1370.52', at: now - 1000 }, ...extra });
   return { root, paths, file, now, report, failed };
 }
+
+test('Linux按实际选择探测Chrome，诊断中的安装状态和浏览器名称一致', async t => {
+  const probed = await probeEdgeInstallation({ platform: 'linux', env: {}, exists: file => file === '/opt/google/chrome/chrome',
+    readVersion: async file => { assert.equal(file, '/opt/google/chrome/chrome'); return '158.0.8127.88'; } });
+  assert.deepEqual(probed, { installed: true, version: '158.0.8127.88', channel: 'chrome' });
+  const f = fixture(t);
+  const found = (await f.report(null, probed)).checks.find(item => item.id === 'browser');
+  assert.equal(found.status, 'pass');
+  assert.equal(found.evidence.channel, 'chrome');
+  assert.match(found.message, /Google Chrome 158/);
+  const missing = (await f.report(null, { installed: false, channel: 'chrome' })).checks.find(item => item.id === 'browser');
+  assert.equal(missing.status, 'fail');
+  assert.match(missing.message, /未找到 Google Chrome/);
+});
 
 test('106只作为版本证据，不凭版本号强制拒绝或调用真实Edge', async t => {
   const probed = await probeEdgeInstallation({ candidates: ['synthetic-edge.exe'], exists: () => true, readVersion: async () => '106.0.1370.52' });

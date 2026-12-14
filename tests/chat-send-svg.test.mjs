@@ -156,7 +156,9 @@ test('用户原有草稿或最终阶段改写的草稿均保留', async () => {
     try {
       if (initial) {
         await f.page.locator('#editor').fill('合成用户原有草稿');
-        await assert.rejects(f.chat.sendMessage(f.contact.id, '合成自动草稿', { allowed: true }), /已有草稿/);
+        const draft = await f.chat.sendMessage(f.contact.id, '合成自动草稿', { allowed: true });
+        assert.equal(draft.failureCode, 'CHAT_USER_DRAFT_PRESENT');
+        assert.equal(draft.deliveryUncertain, false);
         assert.equal(await f.page.locator('#editor').innerText(), '合成用户原有草稿');
       } else {
         const authorize = async ({ phase }) => { if (phase === 'before-click') await f.page.locator('#editor').fill('合成用户改写草稿'); return true; }; authorize.beginDispatch = async () => () => {};

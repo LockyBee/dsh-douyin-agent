@@ -172,3 +172,14 @@ test('点赞收藏设置经过真实 HTTP 会话校验，两开关持久回读�
   const read = await f.request('/api/reactions/state'); assert.equal(read.status, 200); assert.deepEqual(read.body.policy, { like: true, favorite: false });
   assert.equal(f.stats().browserCalls, 0); assert.equal(JSON.stringify(read.body).includes(f.config.apiKey), false);
 });
+
+test('独立软件只核对明确指定的互动，不操作抖音页面', async t => {
+  const f = await fixture(t), service = await f.controller.getReactions();
+  fs.writeFileSync(service.files.ledger, JSON.stringify({ version: 1, operations: [{ operationId: 'review', action: 'like', videoId: '12345', status: 'uncertain' }] }));
+  const route = '/api/reactions/resolve', input = { operationId: 'review', outcome: 'not-sent' };
+  assert.equal((await f.request(route, input, { 'x-session-token': 'wrong' })).status, 403);
+  assert.equal((await f.request(route, input, { origin: 'https://other.invalid' })).status, 403);
+  assert.equal((await f.request(route, input)).body.paused, false);
+  assert.equal(service.state().recent[0].status, 'resolved-not-sent');
+  assert.equal(f.stats().browserCalls, 0);
+});

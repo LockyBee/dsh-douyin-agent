@@ -11,6 +11,15 @@ import { connectDedicatedBrowser } from './browser-launcher.mjs';
 
 const execute = promisify(execFile);
 const versionOf = value => /^\d+\.\d+\.\d+\.\d+$/.exec(String(value || '').trim())?.[0] || null;
+export function preferredBrowserChannel({ platform = process.platform, env = process.env } = {}) {
+  const requested = String(env.DOUYIN_BROWSER || '').trim().toLowerCase();
+  return platform === 'linux' && !['msedge', 'edge'].includes(requested) ? 'chrome' : 'msedge';
+}
+export const browserChannelName = channel => channel === 'chrome' ? 'Google Chrome' : 'Microsoft Edge';
+const linuxBrowserPaths = {
+  chrome: ['/opt/google/chrome/chrome', '/usr/bin/google-chrome-stable', '/usr/bin/google-chrome'],
+  msedge: ['/opt/microsoft/msedge/msedge', '/usr/bin/microsoft-edge-stable', '/usr/bin/microsoft-edge'],
+};
 export function sanitizeBrowserFailure(value) {
   return String(value || '').replace(/\bBearer\s+[^\s,;"']+/gi, 'Bearer [凭据已隐藏]')
     .replace(/\b(?:token|api[-_]?key|cookie|authorization)\s*[:=]\s*[^\s，。；]+/gi, '[凭据已隐藏]')
@@ -18,14 +27,15 @@ export function sanitizeBrowserFailure(value) {
     .replace(/[A-Za-z]:[\\/][^\r\n"'<>]*/g, '[本地路径]').replace(/\/(?:Users|home)\/[^\r\n"'<>]*/g, '[本地路径]')
     .split('\n').slice(0, 5).join('\n').slice(0, 1200);
 }
-export function classifyBrowserLaunchError(error, { version } = {}) {
+export function classifyBrowserLaunchError(error, { version, channel = 'msedge' } = {}) {
   const raw = String(error?.message || error || ''), browserVersion = versionOf(version), details = sanitizeBrowserFailure(error?.stack || raw);
-  let code = 'EDGE_LAUNCH_FAILED', message = '专用 Microsoft Edge 启动后退出或未能就绪。请更新 Microsoft Edge 和抖音助手后重试；若仍失败，请提交自检中的启动详情。';
+  const browserName = browserChannelName(channel);
+  let code = 'EDGE_LAUNCH_FAILED', message = `专用 ${browserName} 启动后退出或未能就绪。请更新浏览器和抖音助手后重试。若仍失败，可提交自检中的启动详情。`;
   if (/ProcessSingleton|user data directory|profile.*(?:in use|already)|资料目录.*占用/i.test(raw)) { code = 'BROWSER_PROFILE_IN_USE'; message = '专用资料目录正在被其他浏览器使用，请正常关闭旧专用窗口后重试；不要删除个人资料或重复启动。'; }
-  else if (/EACCES|EPERM|access is denied|permission denied/i.test(raw)) { code = 'EDGE_ACCESS_DENIED'; message = '系统权限或安全软件阻止了专用 Edge 启动，请检查浏览器及专用资料目录权限，不要删除原资料。'; }
-  else if (/ENOENT|Executable.*(?:does not exist|doesn.t exist|not found)|executable.*找不到/i.test(raw)) { code = 'EDGE_MISSING'; message = '未找到可启动的 Microsoft Edge，请核对 Edge 安装，再重新自检；本次没有安装或切换浏览器。'; }
-  else if (/unsupported.*(?:browser|version)|(?:browser|version).*(?:not supported|incompatible)|protocol.*(?:unsupported|not supported|unknown method)/i.test(raw)) { code = 'EDGE_VERSION_INCOMPATIBLE'; message = '启动异常明确报告浏览器版本或协议不兼容，请更新 Microsoft Edge 和抖音助手后重试。'; }
-  return { code, message: (browserVersion ? `标准路径 Edge 版本 ${browserVersion}。` : '未读取到标准路径 Edge 版本。') + message, browserVersion, details };
+  else if (/EACCES|EPERM|access is denied|permission denied/i.test(raw)) { code = 'EDGE_ACCESS_DENIED'; message = `系统权限或安全软件阻止了专用 ${browserName} 启动，请检查浏览器及专用资料目录权限。`; }
+  else if (/ENOENT|Executable.*(?:does not exist|doesn.t exist|not found)|executable.*找不到/i.test(raw)) { code = 'EDGE_MISSING'; message = `未找到可启动的 ${browserName}，请核对安装后重新自检。`; }
+  else if (/unsupported.*(?:browser|version)|(?:browser|version).*(?:not supported|incompatible)|protocol.*(?:unsupported|not supported|unknown method)/i.test(raw)) { code = 'EDGE_VERSION_INCOMPATIBLE'; message = `启动异常明确报告浏览器版本或协议不兼容，请更新 ${browserName} 和抖音助手后重试。`; }
+  return { code, message: (browserVersion ? `标准路径 ${browserName} 版本 ${browserVersion}。` : `未读取到标准路径 ${browserName} 版本。`) + message, browserVersion, details };
 }
 async function readEdgeFileVersion(file) {
   if (process.platform !== 'win32' || !process.env.SystemRoot) return null;
@@ -40,11 +50,20 @@ function findEdgeExecutable({ env = process.env, candidates, exists = existsSync
   const files = candidates || roots.map(root => path.join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe'));
   return files.find(candidate => exists(candidate));
 }
-export async function probeEdgeInstallation({ env, candidates, exists, readVersion = readEdgeFileVersion } = {}) {
-  const file = findEdgeExecutable({ env, candidates, exists });
-  if (!file) return { installed: false, version: null, channel: 'msedge' };
+function findBrowserExecutable({ platform, channel, env, candidates, exists = existsSync }) {
+  if (platform === 'linux') return (candidates ?? linuxBrowserPaths[channel]).find(exists);
+  return findEdgeExecutable({ env, candidates, exists });
+}
+async function readLinuxBrowserVersion(file) {
+  const { stdout } = await execute(file, ['--version'], { timeout: 3000, maxBuffer: 2048 });
+  return /\b(?:Google Chrome|Microsoft Edge)\s+(\d+\.\d+\.\d+\.\d+)\b/.exec(stdout)?.[1] ?? null;
+}
+export async function probeEdgeInstallation({ platform = process.platform, env = process.env, candidates, exists, readVersion = platform === 'linux' ? readLinuxBrowserVersion : readEdgeFileVersion } = {}) {
+  const channel = preferredBrowserChannel({ platform, env });
+  const file = findBrowserExecutable({ platform, channel, env, candidates, exists });
+  if (!file) return { installed: false, version: null, channel };
   let version = null; try { version = versionOf(await readVersion(file)); } catch {}
-  return { installed: true, version, channel: 'msedge' };
+  return { installed: true, version, channel };
 }
 
 export async function launchWindowsVisibleEdge({ profile, port, spawnEdge = spawn } = {}) {
@@ -180,10 +199,13 @@ export async function installNativeFocusReset(context, { onFailure = () => {}, t
   } catch (error) { await close(); throw fault || focusFailure(error); }
 }
 
-export async function runBrowserHost({ profile, controlDir, port, mode = 'visible', launchVisible, chromiumImpl = chromium, probeInstallation = probeEdgeInstallation, logger = console, processImpl = process } = {}) {
+export async function runBrowserHost({ profile, controlDir, port, mode = 'visible', launchVisible, chromiumImpl = chromium, probeInstallation = probeEdgeInstallation, logger = console, processImpl = process, platform = process.platform, env = process.env } = {}) {
   if (!profile || !controlDir || !Number.isInteger(port) || port < 1024 || port > 65535 || !['visible', 'background'].includes(mode)) return { started: false, exitCode: 2 };
   mkdirSync(controlDir, { recursive: true });
-  const stateFile = path.join(controlDir, 'browser.json'), startedAt = Date.now(), instanceId = randomUUID(); let context, installation, focusFailed = false, closed = false, exited = false, readyPublished = false;
+  const stateFile = path.join(controlDir, 'browser.json'), startedAt = Date.now(), instanceId = randomUUID();
+  const channel = preferredBrowserChannel({ platform, env });
+  const executablePath = platform === 'linux' ? findBrowserExecutable({ platform, channel, env }) : undefined;
+  let context, installation, focusFailed = false, closed = false, exited = false, readyPublished = false;
   const writeState = (ready, extra = {}, initial = false) => {
     if (!initial) {
       let owner; try { owner = JSON.parse(readFileSync(stateFile, 'utf8')); } catch { return false; }
@@ -197,10 +219,10 @@ export async function runBrowserHost({ profile, controlDir, port, mode = 'visibl
   const exit = code => { if (!exited) { exited = true; processImpl.exit(code); } };
   try {
     writeState(false, {}, true);
-    try { installation = await probeInstallation(); } catch {}
+    try { installation = await probeInstallation({ platform, env }); } catch {}
     const nativeVisible = mode === 'visible' && typeof launchVisible === 'function';
     context = nativeVisible ? await launchVisible({ profile, port }) : await chromiumImpl.launchPersistentContext(profile, {
-      channel: 'msedge', headless: mode === 'background', viewport: mode === 'background' ? { width: 1440, height: 900 } : null, ignoreDefaultArgs: ['--mute-audio'],
+      channel, ...(executablePath ? { executablePath } : {}), headless: mode === 'background', viewport: mode === 'background' ? { width: 1440, height: 900 } : null, ignoreDefaultArgs: ['--mute-audio'],
       args: [`--remote-debugging-port=${port}`, '--remote-debugging-address=127.0.0.1', '--autoplay-policy=no-user-gesture-required', ...(mode === 'background' ? ['--enable-automation', '--disable-gpu'] : [])],
     });
     context.on('close', () => {
@@ -224,12 +246,12 @@ export async function runBrowserHost({ profile, controlDir, port, mode = 'visibl
     nativeFocus?.assertHealthy();
     if (closed || !writeState(true, { browserVersion: versionOf(installation?.version) })) throw new Error('专用浏览器已退出或宿主归属已变化。');
     readyPublished = true;
-    logger.log(mode === 'background' ? '专用抖音 Edge 已在后台启动。' : '专用抖音 Edge 已启动。');
+    logger.log(`专用抖音 ${browserChannelName(channel)} ${mode === 'background' ? '已在后台启动' : '已启动'}。`);
     for (const signal of ['SIGINT', 'SIGTERM']) processImpl.on(signal, () => context.close().finally(() => exit(0)));
     return { started: true, exitCode: 0 };
   } catch (error) {
     try { await context?.close(); } catch {}
-    const failure = error.code === 'EDGE_FOCUS_RESET_FAILED' ? { code: error.code, message: error.message, browserVersion: versionOf(installation?.version), details: sanitizeBrowserFailure(error.cause?.stack || error.message) } : classifyBrowserLaunchError(error, { version: installation?.version });
+    const failure = error.code === 'EDGE_FOCUS_RESET_FAILED' ? { code: error.code, message: error.message, browserVersion: versionOf(installation?.version), details: sanitizeBrowserFailure(error.cause?.stack || error.message) } : classifyBrowserLaunchError(error, { version: installation?.version, channel });
     try { writeState(false, { launchFailure: { ...failure, at: Date.now() } }); } catch {}
     logger.error(failure.message + (failure.details ? '\n' + failure.details : ''));
     return { started: false, exitCode: 1, failure };

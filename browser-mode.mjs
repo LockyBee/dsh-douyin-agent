@@ -71,14 +71,35 @@ export async function browserExecutionMode(browser) {
   verified.set(browser, entry); return entry.promise;
 }
 
-export async function ownedBrowserExecutionMode(browser, owner, signal) {
+async function verifyLinuxVisibleBrowser(pid, owner, { readProcFile, readProcLink }) {
+  const root = `/proc/${pid}`;
+  const [status, cmdline, executable] = await Promise.all([
+    readProcFile(`${root}/status`, 'utf8'),
+    readProcFile(`${root}/cmdline`, 'utf8'),
+    readProcLink(`${root}/exe`),
+  ]);
+  const parent = /^PPid:\s*(\d+)\s*$/m.exec(status)?.[1];
+  if (Number(parent) !== owner.pid || !['chrome', 'msedge'].includes(path.posix.basename(executable))) return false;
+  let args = cmdline.split('\0').filter(Boolean);
+  if (args.length === 1) args = args[0].trim().split(/\s+/);
+  const profile = args.filter(arg => arg.startsWith('--user-data-dir='));
+  const port = args.filter(arg => arg.startsWith('--remote-debugging-port='));
+  return profile.length === 1 && profile[0] === `--user-data-dir=${owner.profile}`
+    && port.length === 1 && port[0] === `--remote-debugging-port=${owner.port}`
+    && !args.some(arg => /^--(?:headless|type)(?:=|$)/.test(arg));
+}
+
+export async function ownedBrowserExecutionMode(browser, owner, signal, {
+  platform = process.platform, readProcFile = fs.promises.readFile, readProcLink = fs.promises.readlink,
+} = {}) {
   const mode = await browserExecutionMode(browser);
   signal?.throwIfAborted();
-  if (mode !== 'unknown' || process.platform !== 'win32' || owner?.mode !== 'visible'
-    || owner.headless !== false || owner.ready !== true || !Number.isSafeInteger(owner.pid)
-    || !Number.isSafeInteger(owner.port) || !path.isAbsolute(owner.profile || '')) return mode;
+  if (mode !== 'unknown' || !['win32', 'linux'].includes(platform) || owner?.mode !== 'visible'
+    || owner.headless !== false || owner.ready !== true || !Number.isSafeInteger(owner.pid) || owner.pid < 1
+    || !Number.isSafeInteger(owner.port) || owner.port < 1024 || owner.port > 65535
+    || !(platform === 'linux' ? path.posix : path.win32).isAbsolute(owner.profile || '')) return mode;
 
-  // 有窗口的 Edge 可能不提供启动参数。以连接返回的 PID 核对 Windows 进程及其宿主。
+  // 以连接返回的浏览器 PID 核对启动参数和父进程。
   let session;
   try {
     session = await browser.newBrowserCDPSession();
@@ -86,6 +107,11 @@ export async function ownedBrowserExecutionMode(browser, owner, signal) {
     const candidates = processInfo.filter(item => item.type === 'browser');
     if (candidates.length !== 1 || !Number.isSafeInteger(candidates[0].id) || candidates[0].id < 1) return mode;
     signal?.throwIfAborted();
+    if (platform === 'linux') {
+      const owned = await verifyLinuxVisibleBrowser(candidates[0].id, owner, { readProcFile, readProcLink });
+      signal?.throwIfAborted();
+      return owned ? 'visible' : mode;
+    }
     const shell = path.join(process.env.SystemRoot || 'C:/Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const command = String.raw`
       $edge=Get-CimInstance Win32_Process -Filter ("ProcessId="+[int]$env:DOUYIN_MODE_EDGE_PID)

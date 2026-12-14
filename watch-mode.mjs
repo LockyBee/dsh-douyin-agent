@@ -15,8 +15,20 @@ function write(file, value) {
 }
 function pageIdentity() {
   const visible = element => { const box = element.getBoundingClientRect(), style = getComputedStyle(element); return box.width > 0 && box.height > 0 && style.visibility !== 'hidden' && style.display !== 'none'; };
-  const text = [...document.querySelectorAll('body *')].filter(element => !element.childElementCount && visible(element) && !element.closest('[data-e2e="im-dialog"],[data-e2e="conversation-item"]')).map(element => element.textContent || '').join('\n').slice(-9000);
-  return { origin: location.origin, pathname:location.pathname, name: window.name, loginRequired: /扫码登录|验证码登录|登录后即可|手机扫码登录/.test(text), verificationRequired: /请完成下方验证|请完成验证|安全验证|拖动滑块/.test(text) };
+  let loginRequired = false;
+  let verificationRequired = document.title?.trim() === '验证码中间页'
+    || [...document.querySelectorAll('#captcha_container,[id^="captcha_container"],[data-e2e="captcha-container"]')].some(visible);
+  for (const element of document.querySelectorAll('body *')) {
+    if (element.childElementCount || element.closest('[data-e2e="im-dialog"],[data-e2e="conversation-item"]')) continue;
+    const text = element.textContent || '';
+    const login = /扫码登录|验证码登录|登录后即可|手机扫码登录/.test(text);
+    const verify = /请完成下方验证|请完成验证|安全验证|拖动滑块/.test(text);
+    if ((login || verify) && visible(element)) {
+      loginRequired ||= login;
+      verificationRequired ||= verify;
+    }
+  }
+  return { origin: location.origin, pathname:location.pathname, name: window.name, loginRequired, verificationRequired };
 }
 // 不改播放、音量、visibility 或计时；只管理本专用视频页的静音属性。
 function installSilentMode({ key, label }) {
@@ -27,7 +39,8 @@ function installSilentMode({ key, label }) {
   const current = window[property];
   if (current && current.label !== label) return { applied: false, reason: '已有其他入口的静默监听，未接管。' };
   if (!enabled) return current?.dispose() || { applied: true, muted: false, mediaCount: 0, restoredMedia: 0, visibility: document.visibilityState };
-  if (current) return current.refresh();
+  if (current?.version === 2) return current.refresh();
+  if (current) current.dispose();
   const owned = new Map();
   const allowed = media => media instanceof HTMLMediaElement && !media.closest('[data-e2e="im-dialog"],[data-e2e="conversation-item"]');
   const restore = (media, value) => { if (value.changed && media.muted === true) { media.muted = value.muted; return true; } return false; };
@@ -43,7 +56,18 @@ function installSilentMode({ key, label }) {
     return { applied: true, muted: [...owned.keys()].every(media => media.muted), mediaCount: owned.size, restoredMedia: 0, visibility: document.visibilityState };
   };
   const onMedia = event => mute(event.target);
-  const observer = new MutationObserver(refresh);
+  // 弹幕、进度条等更新不需要重扫播放器。仅处理新增媒体和已离开文档的旧媒体。
+  const observer = new MutationObserver(records => {
+    for (const [media,value] of owned) if (!media.isConnected || !allowed(media)) {
+      restore(media,value);
+      owned.delete(media);
+    }
+    for (const record of records) for (const node of record.addedNodes) {
+      if (node.nodeType !== 1 || !node.isConnected) continue;
+      if (node instanceof HTMLMediaElement) mute(node);
+      else node.querySelectorAll('video,audio').forEach(mute);
+    }
+  });
   observer.observe(document, { subtree: true, childList: true });
   document.addEventListener('play', onMedia, true); document.addEventListener('volumechange', onMedia, true);
   const dispose = () => {
@@ -52,7 +76,7 @@ function installSilentMode({ key, label }) {
     const mediaCount = owned.size; owned.clear(); if (window[property]?.dispose === dispose) delete window[property];
     return { applied: true, muted: false, restoredMedia, mediaCount, visibility: document.visibilityState };
   };
-  window[property] = { label, refresh, dispose };
+  window[property] = { version: 2, label, refresh, dispose };
   return refresh();
 }
 
@@ -97,7 +121,7 @@ export class WatchMode {
     try {
       const silent = this.policy().silent, label = anyVideoSource ? identity.name : browserPageLabel(this.source), key = `dafeiyu-watch-mode:${label.replace('deepseek-douyin-', '')}`;
       if (!this.installed.has(page)) { await page.addInitScript(installSilentMode, { key, label }); this.installed.add(page); }
-      await page.evaluate(({ key, silent }) => { sessionStorage.setItem(key, String(silent)); }, { key, silent });
+      await page.evaluate(({ key, silent }) => { if (sessionStorage.getItem(key) !== String(silent)) sessionStorage.setItem(key, String(silent)); }, { key, silent });
       const result = await page.evaluate(installSilentMode, { key, label });
       this.lastApplied = { silent, ...result, executionMode: await browserExecutionMode(page.context?.()?.browser?.()), at: new Date(this.now()).toISOString(), focusRequested: false, playbackChanged: false, visibilityEmulated: false };
       return this.lastApplied;
@@ -105,7 +129,7 @@ export class WatchMode {
   }
   windows() {
     const value = read(this.windowsFile, { version: 1, windows: [] });
-    if (value?.version !== 1 || !Array.isArray(value.windows) || value.windows.length > 32 || value.windows.some(item => !Number.isSafeInteger(item.windowId) || typeof item.targetId !== 'string' || !item.targetId || !['normal', 'maximized', 'fullscreen'].includes(item.previousState) || typeof item.minimizedConfirmed !== 'boolean' || !sourcesValid(item.source)) || new Set(value.windows.map(item => item.windowId)).size !== value.windows.length) throw fail('专用窗口变更凭据损坏，未操作窗口。');
+    if (value?.version !== 1 || !Array.isArray(value.windows) || value.windows.some(item => !item || !Number.isSafeInteger(item.windowId) || typeof item.targetId !== 'string' || !item.targetId || !['normal', 'maximized', 'fullscreen'].includes(item.previousState) || typeof item.minimizedConfirmed !== 'boolean' || !sourcesValid(item.source)) || new Set(value.windows.map(item => item.windowId)).size !== value.windows.length) throw fail('专用窗口变更凭据损坏，未操作窗口。');
     return value;
   }
   async target(page) {
@@ -147,16 +171,16 @@ export class WatchMode {
     if (!browser) throw fail('无法核对专用浏览器窗口归属，未隐藏窗口。');
     const pages = browser.contexts().flatMap(context => context.pages()).filter(candidate => !candidate.isClosed());
     if (pages.length > 32) throw fail('专用浏览器标签页过多，未自动改动窗口。');
-    const targetIds = new Set();
+    const openTargets = new Map();
     for (const candidate of pages) {
       const other = await this.target(candidate);
+      openTargets.set(other.targetId, other.windowId);
       if (other.windowId !== target.windowId) continue;
-      targetIds.add(other.targetId);
       const checked = await this.identity(candidate, true);
       if (checked.blocked) throw fail('同一窗口包含非受管页面或登录验证，未隐藏窗口。');
     }
-    if (!targetIds.has(target.targetId)) throw fail('目标作品页没有出现在已核对的专用窗口中。');
-    return { ...target, targetIds };
+    if (openTargets.get(target.targetId) !== target.windowId) throw fail('目标作品页没有出现在已核对的专用窗口中。');
+    return { ...target, openTargets };
   }
   async revealWindow(page) {
     const release = this.acquireControl();
@@ -184,11 +208,11 @@ export class WatchMode {
     const release = this.acquireControl();
     try {
       const target = await this.managedWindow(page, anyManaged), value = this.windows();
-      if (value.keepVisible?.windowId === target.windowId && target.targetIds.has(value.keepVisible.targetId)) return { minimized: false, keptVisible: true, changed: false, focusRequested: false };
+      if (value.keepVisible?.windowId === target.windowId && target.openTargets.get(value.keepVisible.targetId) === target.windowId) return { minimized: false, keptVisible: true, changed: false, focusRequested: false };
       if (target.bounds.windowState === 'minimized') return { minimized: true, changed: false, focusRequested: false };
       if (!['normal', 'maximized', 'fullscreen'].includes(target.bounds.windowState)) throw fail('专用窗口状态无法核对，未隐藏窗口。');
       if (target.bounds.windowState === 'fullscreen') throw fail('专用窗口处于全屏，保留用户状态；退出全屏后才能请求静默最小化。');
-      value.windows = value.windows.filter(item => item.windowId !== target.windowId);
+      value.windows = value.windows.filter(item => item.windowId !== target.windowId && target.openTargets.get(item.targetId) === item.windowId);
       const operation = { windowId: target.windowId, targetId: target.targetId, previousState: target.bounds.windowState, source: this.source, minimizedConfirmed: false, at: new Date(this.now()).toISOString() };
       value.windows.push(operation);
       write(this.windowsFile, value);

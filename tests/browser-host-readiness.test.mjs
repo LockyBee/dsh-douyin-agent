@@ -23,6 +23,17 @@ test('Windows资料目录规范化分隔符、大小写和父路径，其他目�
   assert.equal(sameBrowserProfile('C:\\Synthetic\\profile', 'C:\\Synthetic\\other', 'win32'), false);
   assert.equal(sameBrowserProfile('/tmp/Profile', '/tmp/profile', 'darwin'), false);
 });
+
+test('启动时间首次查不到时复核，成功后复用宿主，复用的 PID 仍被拒绝', async () => {
+  const recorded = { ...state, startedAt: 1000 };
+  for (const [birth, expected] of [[900, 'connect'], [2000, 'foreign'], [null, 'unverified']]) {
+    let attempts = 0;
+    assert.equal(await dedicatedHostPlan(recorded, {
+      ...options, endpointReady: true, readProcessBirth: async () => ++attempts === 1 ? null : birth,
+    }), expected);
+    assert.equal(attempts, 2);
+  }
+});
 test('实际进程启动时间能识别同PID的陈旧记录，核查过程不终止进程', async t => {
   const child = spawn(process.execPath, ['-e', 'console.log("synthetic-ready");setInterval(()=>{},1000)'], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
   t.after(async () => { if (child.exitCode === null) { const done = once(child, 'exit'); child.kill(); await done; } });

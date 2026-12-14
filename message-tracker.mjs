@@ -5,6 +5,8 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const reliableOrder = row => Number.isSafeInteger(row.order) && row.order >= 0;
 const nativeId = row => typeof row.nativeId === 'string' && row.nativeId.length > 0 ? row.nativeId : null;
 const unsettledOutgoing = row => (row.sender || row.direction) === 'outgoing' && (row.serverConfirmed === false || row.pending === true || row.failed === true);
+// 历史窗口只参与重叠匹配。原消息和附件继续交给本轮调用方。
+const anchor = ({id, signature, nativeId, order}) => ({id, signature, nativeId, order});
 const sameMessage = (left, right) => nativeId(left) || nativeId(right)
   ? Boolean(nativeId(left) && nativeId(right) && nativeId(left) === nativeId(right)) : left.signature === right.signature;
 
@@ -69,7 +71,8 @@ export class MessageIdentityTracker {
       ? this.identifyRelative(conversationId, current, previous, initialized)
       : this.identifyAbsolute(conversationId, current, previous, initialized);
     if (new Set(identified.map(row => row.id)).size !== identified.length) throw new Error('网页消息身份重复，已停止自动回复以避免误判水位。');
-    this.windows.set(conversationId, identified);
+    const anchors = identified.map(anchor);
+    this.windows.set(conversationId, anchors);
     if (current.length) { this.modes.set(conversationId, mode); this.emptyBaselines.set(conversationId, false); }
     const nativeArchive = this.nativeIds.get(conversationId) ?? new Map();
     for (const row of identified) if (nativeId(row)) nativeArchive.set(nativeId(row), row.id);
@@ -80,7 +83,7 @@ export class MessageIdentityTracker {
       const identities = JSON.stringify(identified.map(row => row.id));
       const prior = snapshots.findIndex(window => JSON.stringify(window.map(row => row.id)) === identities);
       if (prior >= 0) snapshots.splice(prior, 1);
-      snapshots.push(identified);
+      snapshots.push(anchors);
       while (snapshots.length > 128 || (snapshots.length > 1 && snapshots.reduce((sum, window) => sum + window.length, 0) > 5000)) snapshots.shift();
       this.snapshots.set(conversationId, snapshots);
     }
@@ -147,14 +150,14 @@ export class MessageIdentityTracker {
     const trustedPrefix=identified.slice();
     while(trustedPrefix.length&&unsettledOutgoing(trustedPrefix.at(-1)))trustedPrefix.pop();
     if (latestVerified && trustedPrefix.length && (nativeId(trustedPrefix.at(-1)) || reliableOrder(trustedPrefix.at(-1)))
-      && (!initialized || emptyFirst || trustedOverlap)) this.latestWindows.set(conversationId, trustedPrefix);
+      && (!initialized || emptyFirst || trustedOverlap)) this.latestWindows.set(conversationId, trustedPrefix.map(anchor));
     const provisional = this.unverifiedBaselines.get(conversationId);
     if (provisional && !this.latestWindows.has(conversationId)) {
       const safeDirection = row => ['incoming', 'outgoing'].includes(row.sender || row.direction) && !(row.sender && row.direction && row.sender !== row.direction);
       const sameInitialWindow = initialized && latestVerified && windowSignature(current) === provisional.signature && current.every(row => safeDirection(row) && (nativeId(row) || reliableOrder(row)));
       provisional.verifiedSamples = sameInitialWindow ? provisional.verifiedSamples + 1 : 0;
       // 重新核实只建立基线，当前窗口不获得新消息资格。
-      if (provisional.verifiedSamples >= 2 && trustedPrefix.length) this.latestWindows.set(conversationId, trustedPrefix);
+      if (provisional.verifiedSamples >= 2 && trustedPrefix.length) this.latestWindows.set(conversationId, trustedPrefix.map(anchor));
     }
     if (this.latestWindows.has(conversationId)) this.unverifiedBaselines.delete(conversationId);
     return identified;

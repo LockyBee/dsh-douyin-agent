@@ -205,3 +205,40 @@ test('允许时段外也会清除已恢复的旧锁错误，旧观看失败回�
   assert.equal(schedule.state().lastError, '');
   assert.deepEqual(schedule.ledger().runs, runs);
 });
+
+test('同一验证持续未通过时减少反复检查，人工完成后唤醒并重新核对',async()=>{
+  let now=0,probes=0;
+  const scheduler=new ScheduledWatch({now:()=>now,checkWatchVerification:async()=>{probes++;return false;}});
+  for(const t of [0,15000,30000,45000,60000,75000,90000]){
+    now=t;
+    await scheduler.confirmVerificationClearance({id:'one'}, {}, 'slot');
+  }
+  assert.ok(probes<=4);
+  const before=probes;
+  scheduler.verificationFinished();
+  await scheduler.confirmVerificationClearance({id:'one'}, {}, 'slot');
+  assert.equal(probes,before+1);
+  await scheduler.confirmVerificationClearance({id:'two'}, {}, 'slot');
+  assert.equal(probes,before+2);
+});
+test('观看暂停后到了时段外只清理一次，验证和手动页面不触发清理',async t=>{
+  const f=fixture(t,'2026-10-23T04:00:00Z');
+  f.video.savePolicy({windows:['09:00-10:00'],dailyMinutes:10,dailyRequests:30},{explicit:true});
+  let calls=0;
+  const watch={source:'dsh',runId:'synthetic',updatedAt:new Date().toISOString(),status:'needs_user',lastErrorCode:'WATCH_VERIFICATION_REQUIRED',recovery:{action:'verify'}};
+  const save=()=>fs.writeFileSync(path.join(f.options.stateDir,'watch-state.json'),JSON.stringify(watch));
+  save();
+  const schedule=new ScheduledWatch({...f.options,source:'dsh',getWatchState:async()=>watch,releaseIdle:async()=>{calls++}});
+  schedule.configure({enabled:true},{explicit:true});
+  await schedule.tick();
+  assert.equal(calls,0);
+  watch.lastErrorCode='WATCH_PLAYBACK_PAUSED';watch.recovery.action='resume';save();
+  const manual=path.join(f.options.stateDir,'watch-manual.lock');
+  fs.writeFileSync(manual,JSON.stringify({pid:process.pid,token:'manual'}));
+  await schedule.tick();
+  assert.equal(calls,0);
+  fs.unlinkSync(manual);
+  await schedule.tick();await schedule.tick();
+  assert.equal(calls,1);
+  assert.equal(f.starts(),0);
+});

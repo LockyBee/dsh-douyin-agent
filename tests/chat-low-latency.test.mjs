@@ -133,3 +133,142 @@ test('仅视频轮次锁存在时聊天不等待轮次结束，仍只处理许�
   await until(() => f.sent.length === 1); await idle(f.service);
   assert.equal(f.inputs.length, 1); assert.equal(fs.existsSync(path.join(f.directory, 'watch-loop.lock')), true);
 });
+
+for (const stage of ['读取时重绘', '发送前重绘', '发送前断线', '发送通道占用', '生成时又来消息']) {
+  test('未读清零后下一轮继续核对，且只回复一次 · ' + stage, async t => {
+    const f = fixture(t);
+    await start(f);
+    const read = f.browser.readConversation;
+    let reads = 0;
+    f.browser.readConversation = async (...args) => {
+      ++reads;
+      if (reads === 1 && stage === '读取时重绘' || reads === 2 && stage === '发送前重绘')
+        throw Object.assign(new Error('重绘'), { code: 'CHAT_SNAPSHOT_CHANGED' });
+      if (reads === 2 && stage === '发送前断线')
+        throw Object.assign(new Error('断开'), { code: 'BROWSER_NOT_RUNNING' });
+      if (reads === 2 && stage === '生成时又来消息') f.messages.push(incoming('follow', '合成追问'));
+      return read(...args);
+    };
+    if (stage === '发送通道占用') {
+      const outbound = f.service.outbound;
+      f.service.outbound = { run: async () => {
+        f.service.outbound = outbound;
+        throw Object.assign(new Error('通道忙'), { code: 'OUTBOUND_BUSY', beforeDelivery: true });
+      }};
+    }
+    f.browser.unreadCounts = async () => ({ available: true, counts: {} });
+    f.messages.push(incoming('new', '合成提问'));
+    await f.service.poll();
+    assert.equal(f.sent.length, 0);
+    await f.service.poll();
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.inputs.length, stage === '生成时又来消息' ? 2 : 1);
+    const done = reads;
+    await f.service.poll();
+    assert.equal(reads, done);
+    assert.equal(f.sent.length, 1);
+  });
+}
+
+test('未读探测失败一次，恢复后能在下一轮发现新消息', async t => {
+  const f = fixture(t);
+  await start(f);
+  let calls = 0;
+  f.browser.unreadCounts = async () => ++calls === 1 ? { available: false } : { available: true, counts: { [contact.id]: 1 } };
+  f.service.lastFullScanAt = Date.now();
+  await f.service.poll();
+  f.messages.push(incoming('new', '合成提问'));
+  await f.service.poll();
+  assert.equal(f.sent.length, 1);
+});
+
+test('发送结果未知时，即使页面重绘也不自动重发', async t => {
+  const f = fixture(t);
+  await start(f);
+  let attempts = 0;
+  f.browser.sendMessage = async () => { attempts++; throw Object.assign(new Error('回执丢失'), {code:'CHAT_SNAPSHOT_CHANGED'}); };
+  f.messages.push(incoming('new', '合成提问'));
+  await f.service.poll();
+  await f.service.poll();
+  assert.equal(attempts, 1);
+  assert.equal(f.inputs.length, 1);
+});
+
+test('明确许可通知直接读会话，不被慢速名单探测挡住', async t => {
+  const f = fixture(t);
+  await start(f);
+  let probes = 0;
+  f.service.lastFullScanAt = Date.now();
+  f.browser.unreadCounts = async () => { probes++; return {available:true,counts:{}}; };
+  f.messages.push(incoming('new','合成提问'));
+  f.service.notifyIncoming(contact.id);
+  await idle(f.service);
+  assert.equal(f.sent.length,1);
+  assert.equal(probes,0);
+});
+test('发送前断线期间出现人工回复，恢复时丢弃旧答复', async t => {
+  const f = fixture(t);
+  await start(f);
+  const read=f.browser.readConversation;
+  let calls=0;
+  f.browser.readConversation=async (...args)=>{
+    if (++calls===2) throw Object.assign(new Error('断开'),{code:'CHAT_PAGE_NOT_OPEN'});
+    return read(...args);
+  };
+  f.browser.unreadCounts=async()=>({available:true,counts:{}});
+  f.messages.push(incoming('new','合成提问'));
+  await f.service.poll();
+  f.messages.push({id:'manual',sender:'outgoing',text:'合成人工回复',arrivalClassification:'new-tail'});
+  await f.service.poll();
+  assert.ok(calls>=3);
+  assert.equal(f.sent.length,0);
+  assert.equal(f.inputs.length,1);
+});
+
+test('短时间连续发来的消息合并为一次生成，不先答半句', async t=>{
+  const f=fixture(t);
+  await start(f);
+  f.messages.push(incoming('part1','第一段'));
+  f.service.notifyIncoming(contact.id);
+  await pause(40);
+  f.messages.push(incoming('part2','第二段'));
+  f.service.notifyIncoming(contact.id);
+  await idle(f.service);
+  assert.equal(f.inputs.length,1);
+  assert.deepEqual(f.inputs[0].replyToIds,['part1','part2']);
+  assert.equal(f.sent.length,1);
+});
+
+test('同一回复任务断线重连时，迟到的旧订阅必须释放且不能再唤醒',async t=>{
+  const pending=Promise.withResolvers(), listeners=[], closed=[];
+  const f=fixture(t,{browser:{subscribeIncoming:cb=>{
+    listeners.push(cb);
+    return listeners.length===1?pending.promise:()=>closed.push('new');
+  }},options:{pollIntervalMs:60_000}});
+  await start(f,true);
+  f.service.startPolling({immediate:false});
+  pending.resolve(()=>closed.push('old'));
+  await pause(25);
+  assert.deepEqual(closed,['old']);
+  const reads=f.reads();
+  listeners[0]({recipientId:contact.id});
+  await idle(f.service);
+  assert.equal(f.reads(),reads);
+  f.service.stop();
+  assert.deepEqual(closed,['old','new']);
+});
+
+test('首次绑定失败后，只在页面恢复并到达重试时间后重建一次通知',async t=>{
+  let calls=0;
+  const f=fixture(t,{browser:{
+    subscribeIncoming:async()=>{if(++calls===1)throw new Error('重连中');return ()=>{};},
+    unreadCounts:async()=>({available:true,counts:{}})
+  },options:{pollIntervalMs:60_000}});
+  await start(f,true);
+  await f.service.poll();
+  assert.equal(calls,1);
+  f.service.notificationRetryAt=Date.now()-1;
+  await f.service.poll();
+  await f.service.poll();
+  assert.equal(calls,2);
+});

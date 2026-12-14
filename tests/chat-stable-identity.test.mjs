@@ -109,3 +109,25 @@ test('运行中的旧身份发送等待队列升级后也只能等待可靠补�
   f.service.policy.allowlist = f.service.policy.allowlist.map(legacy); fs.writeFileSync(f.service.policyFile, JSON.stringify(f.service.policy)); f.service.watermarks.contacts[f.contact.id].pending.recoveryEvidence.contact = legacy(f.service.watermarks.contacts[f.contact.id].pending.recoveryEvidence.contact); f.service.persist();
   await f.service.poll(); assert.equal(f.sent.length, 0); assert.equal(f.inputs.length, 1); assert.equal(f.service.state().recovery.waitingEvidenceCount,1); assert.equal(f.service.state().recovery.autoPendingCount,0); assert.equal(f.disk().allowlist[0].identityVersion, 2);
 });
+
+test('反馈10：重读同名群不继承旧许可，本人重新勾选后才可匹配分享面板', async t => {
+  const { AutonomousShare } = await import('../autonomous-share.mjs');
+  const { selectForwardRecipient } = await import('../video-forward.mjs');
+  const f = fixture(t, { name: '合成群', id: 'conv:' + hash('旧群名和头像'), isGroup: true, followed: null, relationshipStatus: 'unavailable' });
+  const share = Object.assign(Object.create(AutonomousShare.prototype), { stateDir: f.directory });
+  await configure(f);
+  assert.equal(share.shareableRecipients().length, 0);
+  assert.match(share.unavailableRecipients()[0].reason, /重读名单/);
+  const raw = '8100000000000000001', key = 'rendered:conversation:' + hash(raw);
+  Object.assign(f.contact, stable(key, { name: '合成群', displayName: '合成群', isGroup: true, identityKind: 'rendered-conversation', identityBinding: 'binding:' + hash('group\0' + key) }));
+  await f.service.listContacts();
+  assert.equal(share.shareableRecipients().length, 0);
+  await configure(f);
+  assert.equal(share.unavailableRecipients().length, 0);
+  assert.equal(share.shareableRecipients()[0].id, f.contact.id);
+  const recipient = { isGroup: true, identity: { conversationId: raw }, sendTargetVerified: true, sendLabel: '分享', displayName: '合成群' };
+  const other = { ...recipient, identity: { conversationId: '8100000000000000002' } };
+  assert.equal(selectForwardRecipient([other, recipient], f.disk().allowlist[0]), recipient);
+  assert.throws(() => selectForwardRecipient([other], f.disk().allowlist[0]), { code: 'FORWARD_RECIPIENT_IDENTITY_MISMATCH' });
+  assert.equal(f.sent.length, 0);
+});

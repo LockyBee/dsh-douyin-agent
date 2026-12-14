@@ -228,3 +228,18 @@ test('同批超过四张画面仍回复其他消息，未采集部分明确告�
   assert.equal(f.inputs[0].mediaObservations.reduce((sum, item) => sum + item.frames.length, 0), 4);
   assert.equal(f.inputs[0].mediaObservations.filter(item => item.understandingScope === 'message-not-observed-budget').length, 2);
 });
+
+test('隐藏的旧消息面板已有相同标记，仍能读取当前可见的图文附件', async t => {
+  const f = await dom(t, '<div data-e2e="message-sticker" style="width:120px;height:90px;background:green">合成表情</div>');
+  const raw = await f.read(), contact = { id: 'conv:' + 'a'.repeat(64), displayName: raw.displayName, nativeId: raw.nativeId, conversationType: 'direct', isGroup: false };
+  f.chat.select = async () => ({ contact, flags: {} });
+  const messages = f.chat.publicMessages(contact.id, raw.messages);
+  await f.chat.markMessages(f.page, messages);
+  await f.page.evaluate(() => {
+    const clone = document.querySelector('[data-e2e="im-dialog"]').cloneNode(true);
+    clone.hidden = true;
+    document.body.prepend(clone);
+  });
+  const result = await f.chat.captureMessage(contact.id, messages[0].id, { allowed: true });
+  assert.ok(result.frames.length > 0);
+});

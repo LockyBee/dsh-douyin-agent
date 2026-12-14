@@ -112,6 +112,21 @@ test('同窗出现其他页面或验证就拒绝最小化，不碰不同窗口�
   await assert.rejects(f.mode.minimizeManagedWindow(full), /全屏/); assert.equal(fullscreen.commands.length, 0);
 });
 
+test('兼容已积累 33 条的窗口记录，清理失效记录并保留可恢复的窗口', async t => {
+  const { mode } = fixture(t), window = syntheticWindow();
+  const page = window.add(), other = window.add('deepseek-douyin-api', 2);
+  window.windows.set(2, { windowState: 'minimized' });
+  const receipt = { windowId: 2, targetId: other.targetId, previousState: 'maximized', minimizedConfirmed: true, source: 'api' };
+  const stale = Array.from({ length: 32 }, (_, index) => ({ ...receipt, windowId: index + 3, targetId: `stale-${index}` }));
+  fs.writeFileSync(mode.windowsFile, JSON.stringify({ version: 1, windows: [receipt, ...stale] }));
+
+  mode.configure({ silent: true }, { explicit: true });
+  assert.equal((await mode.minimizeManagedWindow(page)).minimized, true);
+  assert.deepEqual(mode.windows().windows.map(item => item.windowId), [2, 1]);
+  assert.equal((await mode.restoreManagedWindow(other, { explicit: true })).restored, true);
+  assert.equal(window.windows.get(2).windowState, 'maximized');
+});
+
 test('窗口target更换或用户手改状态后不拿旧凭据恢复，外来控制锁不抢占', async t => {
   const f = fixture(t), window = syntheticWindow(), page = window.add(); f.mode.configure({ silent: true }, { explicit: true }); await f.mode.minimizeManagedWindow(page);
   page.targetId = 'synthetic-replaced'; assert.equal((await f.mode.restoreManagedWindow(page, { explicit: true })).changed, false);
@@ -144,4 +159,21 @@ test('同一静默设置覆盖软件和插件作品页的静音，不修改私�
   f.mode.configure({silent:true},{explicit:true});const result=await f.mode.applyBrowser(browser);
   assert.equal(result.applied,true);assert.equal(await api.page.locator('video').evaluate(v=>v.muted),true);assert.equal(await dsh.page.locator('video').evaluate(v=>v.muted),true);assert.equal(await chat.page.locator('video').evaluate(v=>v.muted),false);
   f.mode.configure({silent:false},{explicit:true});await f.mode.applyBrowser(browser);assert.equal(await dsh.page.locator('video').evaluate(v=>v.muted),false);
+});
+
+test('静默监听忽略与视频无关的界面更新，移除和新加的视频仍受管理',async t=>{
+  const f=fixture(t), {page}=await pageFixture(t);
+  f.mode.configure({silent:true},{explicit:true});
+  await f.mode.apply(page);
+  const result=await page.evaluate(async()=>{
+    const query=document.querySelectorAll.bind(document);let scans=0;
+    document.querySelectorAll=(s)=>{if(s==='video,audio')scans++;return query(s);};
+    for(let i=0;i<10;i++){document.body.append(document.createElement('span'));await Promise.resolve();}
+    const before=scans;
+    const video=document.createElement('video');document.body.append(video);await Promise.resolve();
+    const muted=video.muted;
+    video.remove();await Promise.resolve();
+    return {before,muted,restored:!video.muted};
+  });
+  assert.deepEqual(result,{before:0,muted:true,restored:true});
 });

@@ -576,3 +576,28 @@ test('持久基线评论：不确定结果重建后保留原基线，既有无�
   const f=await fixture(t,{result:null});const result=await f.post();assert.equal(result.deliveryUncertain,true);const raw=fs.readFileSync(f.commenter.receiptsFile),snapshot=f.commenter.receipts(),restarted=new CommentBrowser({stateDir:f.stateDir,controller:{withPage:async()=>assert.fail('恢复收据不连接浏览器')},videoLimits:{state:()=>({allowed:true})}});assert.deepEqual(restarted.receipts(),snapshot);assert.equal(checkCommentBaseline(snapshot.operations[0],'public-comment').available,true);assert.deepEqual(fs.readFileSync(f.commenter.receiptsFile),raw);const again=await f.post();assert.equal(again.confirmed,false);assert.equal(await f.page.evaluate(()=>window.commentClicks),1);assert.deepEqual(fs.readFileSync(f.commenter.receiptsFile),raw);
   const legacy={version:1,operations:[{operationId:'legacy-comment',videoId:'12345',status:'uncertain'}]};fs.writeFileSync(f.commenter.receiptsFile,JSON.stringify(legacy));const old=fs.readFileSync(f.commenter.receiptsFile);assert.equal(checkCommentBaseline(f.commenter.receipts().operations[0],'public-comment').available,false);await f.post();assert.deepEqual(fs.readFileSync(f.commenter.receiptsFile),old);assert.equal(await f.page.evaluate(()=>window.commentClicks),1);
 });
+
+test('反馈31：推荐流按作品打开评论面板，核对新标识后发送一次并回读', async t => {
+  const f = await fixture(t);
+  await f.page.evaluate(() => {
+    history.replaceState(null, '', '/?recommend=1');
+    const section = document.querySelector('section'), composer = document.querySelector('.comment-input-container');
+    section.dataset.e2eAwemeId = '12345';
+    const panel = document.querySelector('.comment-mainContent');
+    panel.dataset.e2e = 'comment-panel'; panel.removeAttribute('data-video-id'); panel.dataset.e2eAwemeId = '12345';
+    panel.append(composer); panel.hidden = true;
+    composer.className = ''; composer.dataset.e2e = 'comment-input';
+    const button = document.createElement('button'); button.dataset.e2e = 'feed-comment-icon'; button.innerText = '评论';
+    section.append(button); window.panelClicks = 0;
+    button.onclick = () => { window.panelClicks++; panel.hidden = false; };
+  });
+  assert.equal((await f.post()).confirmed, true);
+  assert.deepEqual(await f.page.evaluate(() => [window.panelClicks, window.commentClicks]), [1, 1]);
+});
+
+test('反馈31：新旧作品标识不一致时拒绝填写评论', async t => {
+  const f = await fixture(t);
+  await f.page.evaluate(() => { const root = document.querySelector('.comment-input-container'); root.dataset.videoId = '12345'; root.dataset.e2eAwemeId = '777'; });
+  assert.equal((await f.post()).confirmed, false);
+  assert.equal(await f.page.evaluate(() => window.commentClicks), 0);
+});

@@ -46,23 +46,39 @@ export function CommentsPanel({ state, reactions, connected, api, run, busy }) {
     else if (draft.enabled) throw new Error('评论每轮上限须填写1至3的整数。');
     return result;
   }, write: payload => api('/api/comments/configure', payload), available: ready });
-  async function resolve(operationId, outcome) {
-    if (resolving.current.has(operationId)) return;
-    resolving.current.add(operationId);
-    try { await api('/api/comments/resolve', { operationId, outcome }); setSubmitted(old => new Set([...old, operationId])); }
-    catch (error) { resolving.current.delete(operationId); throw error; }
+  async function resolve(operationId, outcome, kind = 'comments') {
+    const key = kind + ':' + operationId;
+    if (resolving.current.has(key)) return;
+    resolving.current.add(key);
+    try { await api('/api/' + kind + '/resolve', { operationId, outcome }); setSubmitted(old => new Set([...old, key])); }
+    catch (error) { resolving.current.delete(key); throw error; }
   }
-  return <section className="panel" aria-label="自主评论设置"><div className="panel-title"><h2>自主点赞、收藏与评论</h2><Tag>{state?.paused ? '待人工核对' : state?.enabled ? '已许可' : '未启用'}</Tag></div>
+  return <section className="panel" aria-label="自主评论设置"><div className="panel-title"><h2>自主点赞、收藏与评论</h2><Tag>{state?.paused || reactions?.recoveryRequired || reactions?.needsReview?.length ? '待人工核对' : state?.enabled || reactions?.policy?.like || reactions?.policy?.favorite ? '已许可' : '未启用'}</Tag></div>
     <div className="switch-row"><span>允许自主点赞</span><Switch label="允许自主点赞" checked={reactionSave.draft.like} disabled={!connected || !reactions} onChange={value => reactionSave.edit({ like: value }, { immediate: true })} /></div>
     <div className="switch-row"><span>允许自主收藏</span><Switch label="允许自主收藏" checked={reactionSave.draft.favorite} disabled={!connected || !reactions} onChange={value => reactionSave.edit({ favorite: value }, { immediate: true })} /></div>
     <AutoSaveStatus status={reactionSave.status} />
+    {reactions?.recoveryRequired && <p className="notice error">点赞收藏已暂停，旧进程的记录无法匹配。请保留记录并运行自检。</p>}
+    {(reactions?.needsReview || []).map(item => {
+      const action = item.action === 'like' ? '点赞' : '收藏';
+      const key = 'reactions:' + item.operationId;
+      return <div className="paused-contact" key={key}>
+        <strong>请核对作品 {item.videoId} 的{action}状态</strong>
+        {submitted.has(key) ? <p>核对结果已提交，等待回读。</p> : <div className="actions">
+          {['confirmed', 'not-sent'].map(outcome => <Button key={outcome} size="sm"
+            disabled={!connected || reactions.busy || busy.has(key)}
+            onClick={() => { void run(key, () => resolve(item.operationId, outcome, 'reactions')); }}>
+            {outcome === 'confirmed' ? '已' : '未'}{action}
+          </Button>)}
+        </div>}
+      </div>;
+    })}
     <div className="switch-row"><span>允许大肥鱼自主发布评论</span><Switch label="允许自主发布评论" checked={save.draft.enabled} disabled={!ready} onChange={value => save.edit({ enabled: value }, { immediate: true })} /></div>
     <label className="field"><span>评论每日尝试上限</span><Input aria-label="评论每日尝试上限" type="number" min={1} max={20} required value={save.draft.daily} disabled={!ready} onChange={event => save.edit({ daily: event.target.value })} /></label>
     <label className="field"><span>评论每轮尝试上限</span><Input aria-label="评论每轮尝试上限" type="number" min={1} max={3} required value={save.draft.session} disabled={!ready} onChange={event => save.edit({ session: event.target.value })} /></label>
     <AutoSaveStatus status={save.status} />
     {!ready && <p className="notice" role="status">评论状态尚未核实。</p>}
     {ready && Number.isFinite(state.daily?.attempts) && <p>今日尝试 {state.daily.attempts} 次</p>}
-    {(state?.needsReview || []).map(item => <div className="paused-contact" key={item.operationId}><strong>评论结果需要人工核对</strong><p>作品 {item.videoId}；请在抖音确认实际发布情况，不会自动重发。</p>{submitted.has(item.operationId) ? <p>核对结果已提交，等待回读。</p> : <div className="actions"><Button size="sm" disabled={!ready || state.busy || busy.has(`commentReview-${item.operationId}`)} onClick={() => { void run(`commentReview-${item.operationId}`, () => resolve(item.operationId, 'confirmed')); }}>已核对评论已发布</Button><Button size="sm" disabled={!ready || state.busy || busy.has(`commentReview-${item.operationId}`)} onClick={() => { void run(`commentReview-${item.operationId}`, () => resolve(item.operationId, 'not-sent')); }}>已核对评论未发布</Button></div>}</div>)}
+    {(state?.needsReview || []).map(item => <div className="paused-contact" key={item.operationId}><strong>评论结果需要人工核对</strong><p>作品 {item.videoId}；请在抖音确认实际发布情况，不会自动重发。</p>{submitted.has('comments:' + item.operationId) ? <p>核对结果已提交，等待回读。</p> : <div className="actions"><Button size="sm" disabled={!ready || state.busy || busy.has(`commentReview-${item.operationId}`)} onClick={() => { void run(`commentReview-${item.operationId}`, () => resolve(item.operationId, 'confirmed')); }}>已核对评论已发布</Button><Button size="sm" disabled={!ready || state.busy || busy.has(`commentReview-${item.operationId}`)} onClick={() => { void run(`commentReview-${item.operationId}`, () => resolve(item.operationId, 'not-sent')); }}>已核对评论未发布</Button></div>}</div>)}
   </section>;
 }
 

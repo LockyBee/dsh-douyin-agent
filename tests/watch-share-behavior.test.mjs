@@ -390,3 +390,88 @@ test('普通任务模型工具表仍不包含直接私信、转发或分享配�
   const agent = new ApiAgent({ controller: { execute() {} }, config: { apiKey: 'synthetic-key' } });
   assert.equal(agent.toolDefinitions.some(tool => /chat_|forward_video|share_configure|watch_start|watch_stop/.test(tool.name)), false);
 });
+
+test('模型返回时原片确已播完，核对两次后仅切一次，不执行旧停留或学习偏好', async t => {
+  const f = fixture(t, { decisions: [decision('stay',{seconds:2}), decision('stop')] });
+  const execute = f.watch.controller.execute;
+  let reads = 0;
+  f.watch.controller.execute = async (name, ...args) => {
+    const output = await execute(name,...args);
+    if (name === 'douyin_status' && f.requests.length === 1 && output.video.id === ID) {
+      reads++;
+      Object.assign(output.video, {paused:true, ended:true, time:output.video.duration});
+    }
+    return output;
+  };
+  const result = await f.run();
+  assert.equal(result.status,'stopped');
+  assert.equal(reads,2);
+  assert.equal(f.requests.length,2);
+  assert.equal(f.actions.filter(a=>a.name==='douyin_next').length,1);
+  assert.equal(f.actions.some(a=>a.name==='douyin_play'),false);
+  assert.equal(f.personaMemory.snapshot().recentObservations.find(row=>row.videoId===ID).actions.stay,0);
+});
+
+for (const mode of ['稳定','验证','仍是原片','身份冲突']) {
+  test('换片回执延迟时只回读，不重复切换或记录快划 · '+mode, async t => {
+    const f = fixture(t,{decisions:[decision('skip'),decision('stop')]});
+    const execute = f.watch.controller.execute;
+    let reads = 0, switched = false;
+    f.watch.controller.execute = async (name,...args) => {
+      const before = f.current();
+      const output = await execute(name,...args);
+      if (name === 'douyin_next') {
+        switched = true;
+        return {changed:false,reasonCode:'switch-not-confirmed',before:before.video,state:before};
+      }
+      if (name === 'douyin_status' && switched && f.requests.length === 1) {
+        reads++;
+        if(mode==='验证')output.verificationRequired=true;
+        if(mode==='仍是原片')output.video.id=ID;
+        if(mode==='身份冲突')output.videoSelection={identityConflict:true};
+      }
+      return output;
+    };
+    const result=await f.run();
+    assert.equal(f.actions.filter(a=>a.name==='douyin_next').length,1);
+    assert.equal(f.requests.length,mode==='稳定'?2:1);
+    assert.equal(f.personaMemory.snapshot().recentObservations.find(row=>row.videoId===ID).actions.skip,0);
+    if(mode==='稳定'){assert.equal(result.status,'stopped');assert.equal(reads,2);}
+    else if(mode==='验证'){assert.equal(JSON.parse(fs.readFileSync(f.watch.files.state)).lastErrorCode,'WATCH_VERIFICATION_REQUIRED');assert.equal(reads,1);}
+    else {assert.equal(JSON.parse(fs.readFileSync(f.watch.files.state)).lastErrorCode,'WATCH_SWITCH_UNCONFIRMED');assert.ok(reads>0 && reads<=8);}
+  });
+}
+
+test('模型返回瞬间原片短暂停顿，重新读到播放后只重采样，旧决策不能生效',async t=>{
+  const f=fixture(t,{decisions:[decision('skip'),decision('stop')]});
+  const execute=f.watch.controller.execute;
+  let paused=false;
+  f.watch.controller.execute=async(name,...args)=>{
+    const output=await execute(name,...args);
+    if(name==='douyin_status' && f.requests.length===1 && !paused){paused=true;output.video.paused=true;}
+    return output;
+  };
+  const result=await f.run();
+  assert.equal(result.status,'stopped');
+  assert.equal(f.requests.length,2);
+  assert.equal(f.actions.some(a=>['douyin_next','douyin_play'].includes(a.name)),false);
+  assert.equal(f.personaMemory.snapshot().recentObservations[0].actions.skip,0);
+});
+
+test('同一作品连续两次在模型返回时暂停，不反复消耗请求或自动点击',async t=>{
+  const f=fixture(t,{decisions:[decision('skip'),decision('skip'),decision('stop')]});
+  const execute=f.watch.controller.execute;
+  const checked=new Set();
+  f.watch.controller.execute=async(name,...args)=>{
+    const output=await execute(name,...args);
+    if(name==='douyin_status' && f.requests.length && !checked.has(f.requests.length)){
+      checked.add(f.requests.length);
+      output.video.paused=true;
+    }
+    return output;
+  };
+  await f.run();
+  assert.equal(f.requests.length,2);
+  assert.equal(JSON.parse(fs.readFileSync(f.watch.files.state)).lastErrorCode,'WATCH_PLAYBACK_PAUSED');
+  assert.equal(f.actions.some(a=>['douyin_next','douyin_play'].includes(a.name)),false);
+});

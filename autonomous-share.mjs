@@ -103,7 +103,9 @@ export class AutonomousShare {
     return this.policyContacts().filter(item => hasStableConversationIdentity(item)).map(({ id, name, isGroup }) => ({ id, name, isGroup }));
   }
   unavailableRecipients() {
-    return this.policyContacts().filter(item => !hasStableConversationIdentity(item)).map(({ id, name, isGroup }) => ({ id, name, isGroup, reason: '缺少稳定会话身份，不能发送原生作品卡片；仍保留在许可名单，不影响观看或回复。' }));
+    return this.policyContacts().filter(item => !hasStableConversationIdentity(item)).map(({ id, name, isGroup }) => ({ id, name, isGroup, reason: isGroup
+      ? '原许可缺少稳定会话身份。打开目标群后重读名单，核对后取消旧勾选，再勾选已识别的群。仅有群名时不能分享。'
+      : '原许可缺少稳定会话身份，请重新读取名单并核对联系人。' }));
   }
   unresolved(ledger = this.ledger(), except) {
     return ledger.operations.filter(item => item.operationId !== except && ['uncertain', 'reserved', 'clicking'].includes(item.status));

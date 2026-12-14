@@ -21,3 +21,25 @@ test('观察返回有界采样编号，查看原格走真实执行分派并拒�
   state={video:{id:'999'},privateChatVisible:false};await assert.rejects(controller.execute('douyin_video_zoom',args),/页面|作品/);
   controller.storyboardFrames.clear();assert.equal(controller.storyboardFrames.sample,null);
 });
+
+test('浏览器串行队列只保留完成信号，释放上一批采样和页面回调结果', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(),'douyin-queue-'));
+  const controller = new BrowserController({source:'verification',controlDirectory:directory});
+  controller.limitsEnabled=false;
+  controller.page={url:()=> 'https://www.douyin.com/video/1234567890123456789'};
+  controller.connect=async()=>controller.page;
+  controller.watchVideoLimits=()=>{};
+  controller.checkVideoLimits=async()=>{};
+  t.after(async()=>{await controller.close();assert.equal(path.dirname(directory),os.tmpdir());fs.rmSync(directory,{recursive:true,force:true});});
+  const result={state:{video:{id:'1234567890123456789'}},frames:[{mimeType:'image/png',data:'eA==',time:1,videoId:'1234567890123456789'}]};
+  controller.capture=async()=>result;
+  assert.equal(await controller.execute('douyin_observe',{seconds:3}),result);
+  assert.equal(await controller.queue,undefined);
+  const order=[];
+  const first=controller.withPage(async()=>{await new Promise(resolve=>setImmediate(resolve));order.push(1);throw new Error('合成异常');});
+  const next=controller.withPage(async()=>{order.push(2);return result;});
+  await assert.rejects(first,/合成异常/);
+  assert.equal(await next,result);
+  assert.deepEqual(order,[1,2]);
+  assert.equal(await controller.queue,undefined);
+});

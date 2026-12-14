@@ -34,7 +34,7 @@ function isVerificationPause(run, watch, slotKey) {
 
 // 观看按原时段和额度启动，已核验的验证暂停可自动恢复。
 export class ScheduledWatch {
-  constructor({stateDir=resolveRuntimePaths().stateDir,getVideoLimits,getWatchState,recoverRound,startRound,checkWatchVerification,source='api',now=Date.now,intervalMs=5000}={}){Object.assign(this,{stateDir,getVideoLimits,getWatchState,recoverRound,startRound,checkWatchVerification,source,now,intervalMs});this.policyFile=path.join(stateDir,'watch-schedule-policy.json');this.ledgerFile=path.join(stateDir,'watch-schedule-runs.json');this.guardFile=path.join(stateDir,'watch-schedule.guard');this.closed=false;}
+  constructor({stateDir=resolveRuntimePaths().stateDir,getVideoLimits,getWatchState,recoverRound,startRound,checkWatchVerification,releaseIdle,source='api',now=Date.now,intervalMs=5000}={}){Object.assign(this,{stateDir,getVideoLimits,getWatchState,recoverRound,startRound,checkWatchVerification,releaseIdle,source,now,intervalMs});this.policyFile=path.join(stateDir,'watch-schedule-policy.json');this.ledgerFile=path.join(stateDir,'watch-schedule-runs.json');this.guardFile=path.join(stateDir,'watch-schedule.guard');this.closed=false;}
   policy(){return policyOf(load(this.policyFile,{...defaultPolicy}));}
   ledger(){const value=load(this.ledgerFile,{version:1,runs:[]});if(value?.version!==1||!Array.isArray(value.runs)||value.runs.some(item=>!item?.key||!['starting','started','failed','occupied','acknowledged'].includes(item.status)))throw new Error('自动观看回执损坏，未覆盖或重试。');return value;}
   state() {
@@ -82,10 +82,24 @@ export class ScheduledWatch {
     }).finally(() => { this.pending = null; });
     return this.pending;
   }
+  verificationFinished() { this.verificationCheck = null; }
+  async releasePausedPage() {
+    if (!this.releaseIdle || this.closed) return;
+    const saved = load(path.join(this.stateDir,'watch-state.json'),null);
+    if (!saved || saved.source !== this.source || saved.status !== 'needs_user'
+      || saved.lastErrorCode !== 'WATCH_PLAYBACK_PAUSED' || !saved.runId || saved.runId === this.idleReleasedRun) return;
+    if (load(path.join(this.stateDir,'watch-manual.lock'),null)) return;
+    const watch = await this.getWatchState();
+    if (this.closed || !watch || watch.running || watch.busy || watch.pendingRequests || watch.status !== 'needs_user'
+      || watch.recovery?.action !== 'resume' || saved.updatedAt !== watch.updatedAt) return;
+    this.idleReleasedRun = saved.runId;
+    await this.releaseIdle();
+  }
   async confirmVerificationClearance(run, watch, slotKey) {
     const now = this.now();
     if (this.verificationCheck?.id === run.id && now < this.verificationCheck.nextAt) return false;
-    this.verificationCheck = { id: run.id, nextAt: now + VERIFICATION_CHECK_INTERVAL_MS };
+    const attempts = this.verificationCheck?.id === run.id ? this.verificationCheck.attempts + 1 : 1;
+    this.verificationCheck = { id: run.id, attempts, nextAt: now + VERIFICATION_CHECK_INTERVAL_MS * Math.min(4, 2 ** Math.min(2, attempts - 1)) };
     try {
       if (await this.checkWatchVerification() !== true) return false;
       const current = await this.getWatchState();
@@ -108,7 +122,11 @@ export class ScheduledWatch {
     const limits=await this.getVideoLimits();if(!this.policy().enabled){this.abort?.abort(new Error('已关闭允许观看。'));limits.settleWatching?.();return;}
     const recovered=await this.recoverRound?.();
     if(recovered?.recovered)this.control(()=>{const ledger=this.ledger(),stale='上次自主观看留下运行锁，请先点击停止清理残留。';let changed=false;for(const run of ledger.runs)if(run.status==='failed'&&run.error===stale){run.status='acknowledged';run.recovery={code:recovered.reasonCode,recoveryId:recovered.recoveryId,at:new Date(this.now()).toISOString()};changed=true;}if(changed){if(ledger.lastError===stale)ledger.lastError='';write(this.ledgerFile,ledger);if(this.error===stale)this.error='';}});
-    const time=limits.state(),slot=scheduledSlot(time.policy,this.now());if(!slot||!time.allowed)return;
+    const time=limits.state(),slot=scheduledSlot(time.policy,this.now());
+    if (!slot || !time.allowed) {
+      if (!slot && time.reasonCode === 'outside-window') await this.releasePausedPage();
+      return;
+    }
     const manual=load(path.join(this.stateDir,'watch-manual.lock'),null);
     if(manual){if(!Number.isSafeInteger(manual.pid)||manual.pid<1||typeof manual.token!=='string')throw new Error('手动视频操作锁无法核对，未启动自主观看。');try{process.kill(manual.pid,0);return;}catch(error){if(error.code==='EPERM')return;if(error.code!=='ESRCH')throw error;}}
     const watch=await this.getWatchState();if(watch?.running||watch?.busy||watch?.pendingRequests>0)return;

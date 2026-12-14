@@ -356,7 +356,7 @@ test('真实Edge合成前台：建页前停止，不强制清焦点或改变窗�
   const before = f.navigations(); await assert.rejects(f.chat.prepareChat({ automatic: true, authorizePrepare: async () => true }), error => error.code === 'CHAT_FOREGROUND'); assert.equal(f.context.pages().length, 1); assert.equal(f.navigations(), before); assert.equal(await f.sends(), 0);
 });
 
-test('切回有窗口时可在受管作品页后恢复消息入口，前台消息页依然受保护', { timeout: 30_000 }, async t => {
+test('受管前台私信面板可只读准备，关闭的面板和草稿继续受保护', { timeout: 30_000 }, async t => {
   const f = await edgeFixture(t, { foreground: true });
   await installNativeFocusReset(f.context);
   f.controller.executionMode = async () => 'visible';
@@ -369,7 +369,17 @@ test('切回有窗口时可在受管作品页后恢复消息入口，前台消�
   const messagePage = f.controller.page;
   assert.equal(await messagePage.evaluate(() => window.name), 'deepseek-douyin-api-chat');
   await messagePage.bringToFront();
+  assert.equal((await f.chat.prepareChat(options)).prepared, true);
+  assert.equal((await f.chat.prepareChat()).prepared, true);
+  await messagePage.locator('[contenteditable]').fill('合成草稿');
+  await assert.rejects(f.chat.prepareChat(options), error => error.code === 'CHAT_DRAFT_PRESENT');
+  assert.equal(await messagePage.locator('[contenteditable]').innerText(), '合成草稿');
+  await messagePage.locator('[contenteditable]').fill('');
+  await messagePage.evaluate(() => { document.querySelector('[data-e2e="im-dialog"]').hidden = true; });
+  const before = f.navigations();
   await assert.rejects(f.chat.prepareChat(options), error => error.code === 'CHAT_FOREGROUND');
+  assert.equal(f.navigations(), before);
+  assert.equal(await messagePage.locator('[data-e2e="im-dialog"]').isVisible(), false);
   assert.equal(f.context.pages().length, 2);
   assert.equal(await f.sends(), 0);
 });

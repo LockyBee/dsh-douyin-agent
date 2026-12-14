@@ -448,8 +448,32 @@ test('关注面板缺失时返回已有会话和明确的未确认关系，不�
 test('新版关注列表的明确关系标签可读取，推荐用户区域不充当关注证据', async () => {
   const { page, chat } = await fixture();
   try {
-    await page.locator('body').evaluate(body => { body.insertAdjacentHTML('beforeend', '<aside><a href="/user/recommended">不能采用的推荐人</a></aside><div data-e2e="following-list"><div data-e2e="follow-user-item"><a data-e2e="user-name" href="/user/synthetic">测试甲</a><span data-e2e="follow-status">互相关注</span></div></div>'); });
+    await page.locator('body').evaluate(body => { body.insertAdjacentHTML('beforeend', '<aside><a href="/user/recommended">不能采用的推荐人</a></aside><div data-e2e="following-list"><div data-e2e="follow-user-item"><a href="/user/synthetic"><img alt=""></a><a href="/user/synthetic">测试甲</a><span data-e2e="follow-status">互相关注</span></div></div>'); });
     assert.deepEqual(await page.evaluate(readFollowingDom), [{ displayName: '测试甲', mutual: true }]);
+  } finally { await chat.close(); }
+});
+
+test('关注面板先空白再出现行时只点击一次，等待昵称后核对关系', async () => {
+  const { page, chat } = await fixture();
+  try {
+    const html = await page.locator('body').innerHTML();
+    let clicks = 0;
+    await page.exposeFunction('countSyntheticFollow', () => { clicks += 1; });
+    await page.route('https://www.douyin.com/**', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<!doctype html>
+      <a href="https://www.douyin.com/user/synthetic-self"><span>我的</span></a>
+      <button data-e2e="user-info-follow">关注</button>
+      <div data-e2e="following-list" style="height:60px" hidden></div>${html}
+      <script>document.querySelector('[data-e2e="user-info-follow"]').onclick=()=>{
+        window.countSyntheticFollow();
+        const panel=document.querySelector('[data-e2e="following-list"]');
+        panel.hidden=false;
+        setTimeout(()=>{panel.innerHTML='<div data-e2e="follow-user-item"><a href="/user/synthetic"><img alt=""></a><a href="/user/synthetic">测试甲</a><span data-e2e="follow-status">互相关注</span></div>';},800);
+      };</script>` }));
+    chat.following = null;
+    const result = await chat.listContacts({ verifyFollowing: true });
+    assert.equal(clicks, 1);
+    assert.equal(result.relationshipDiscovery.status, 'verified');
+    assert.deepEqual(chat.following, [{ displayName: '测试甲', mutual: true }]);
   } finally { await chat.close(); }
 });
 
@@ -1007,7 +1031,10 @@ test('已有草稿或发送按钮不唯一时不点击发送', async () => {
   try {
     const { contacts } = await chat.listContacts();
     await page.locator('[contenteditable]').fill('用户草稿');
-    await assert.rejects(chat.sendMessage(contacts[0].id, '合成回复', { allowed: true }), /已有草稿/);
+    const draft = await chat.sendMessage(contacts[0].id, '合成回复', { allowed: true });
+    assert.equal(draft.failureCode, 'CHAT_USER_DRAFT_PRESENT');
+    assert.equal(draft.confirmed, false);
+    assert.equal(draft.deliveryUncertain, false);
     assert.equal(await page.locator('[contenteditable]').innerText(), '用户草稿');
     await page.locator('[contenteditable]').fill('');
     await page.evaluate(() => document.querySelector('.e2e-send-msg-btn').after(document.querySelector('.e2e-send-msg-btn').cloneNode(true)));
@@ -1327,10 +1354,10 @@ test('只有空白或零宽占位符视为空草稿，真实文字和图片草�
     assert.equal(sent.confirmed, true);
     assert.equal(await page.evaluate(() => window.sent), 1);
     await page.evaluate(() => document.querySelector('[contenteditable]').textContent = '\u200B用户草稿');
-    await assert.rejects(chat.sendMessage(contacts[0].id, '另一条合成回复', { allowed: true }), /已有草稿/);
+    assert.equal((await chat.sendMessage(contacts[0].id, '另一条合成回复', { allowed: true })).failureCode, 'CHAT_USER_DRAFT_PRESENT');
     assert.equal(await page.locator('[contenteditable]').innerText(), '\u200B用户草稿');
     await page.evaluate(() => document.querySelector('[contenteditable]').innerHTML = '<img src="https://fixture.local/draft.png">');
-    await assert.rejects(chat.sendMessage(contacts[0].id, '另一条合成回复', { allowed: true }), /已有草稿/);
+    assert.equal((await chat.sendMessage(contacts[0].id, '另一条合成回复', { allowed: true })).failureCode, 'CHAT_USER_DRAFT_PRESENT');
     assert.equal(await page.locator('[contenteditable] img').count(), 1);
     assert.equal(await page.evaluate(() => window.sent), 1);
   } finally { await chat.close(); }
@@ -1922,4 +1949,190 @@ test('后台聊天：浏览器真实参数证明无界面时，页面逻辑焦�
     const result = await chat.sendMessage(contacts[1].id, '合成后台回复', { allowed: true });
     assert.equal(result.confirmed, true); assert.equal(result.deliveryUncertain, false); assert.equal(await page.evaluate(() => window.sent), 1);
   } finally { await chat.close(); }
+});
+
+test('反馈10：隐藏旧面板不遮住前台已打开的群，行 Fiber 自有会话字段与头部一致', async t => {
+  const { page, chat } = await fixture();
+  t.after(() => chat.close());
+  const html = await page.content();
+  await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: html }));
+  await page.goto('https://www.douyin.com/');
+  await page.evaluate(() => {
+    const dialog = document.querySelector('[data-e2e="im-dialog"]');
+    const hidden = dialog.cloneNode(true); hidden.hidden = true; dialog.before(hidden);
+    const row = dialog.querySelector('[data-e2e="conversation-item"]'), header = dialog.querySelector('.StackLayoutStackChatHeaderuser');
+    for (const node of [row, header]) { node.removeAttribute('data-conversation-id'); node.setAttribute('data-conversation-type', 'group'); }
+    const conversation = { conversationId: '8100000000000000001', conversationShortId: '7100000000000000001', type: 'group' };
+    row.__reactFiber$test = { memoizedProps: { conversationInfo: conversation } };
+    header.__reactProps$test = { children: [{ props: { conversationInfo: { ...conversation } } }] };
+  });
+  chat.isForeground = async () => true;
+  chat.clickNavigation = () => assert.fail('已打开的前台消息页不得再点击');
+  assert.equal((await chat.prepareChat()).prepared, true);
+  const group = (await chat.listContacts()).contacts[0];
+  assert.equal(group.identityKind, 'rendered-conversation');
+  assert.equal(group.isGroup, true);
+  const row = (await page.evaluate(readContactDom))[0];
+  assert.ok(row.identityKey);
+  for (const read of [readChatIdentityDom, readConversationDom]) {
+    const header = await page.evaluate(read);
+    assert.equal(header.identityConflict, false);
+    assert.equal(header.identityKey, row.identityKey);
+  }
+  await page.evaluate(() => {
+    const row = document.querySelector('[data-e2e="im-dialog"]:not([hidden]) [data-e2e="conversation-item"]');
+    row.__reactProps$test = { conversation: { conversationId: '8100000000000000002' } };
+  });
+  assert.equal((await page.evaluate(readContactDom))[0].identityConflict, true);
+});
+
+test('反馈10：只有行 Fiber 的群 ID 可用，缺少群 ID 时不借用成员 ID', async t => {
+  const { page, chat } = await fixture();
+  t.after(() => chat.close());
+  const html = await page.content();
+  await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: html }));
+  await page.goto('https://www.douyin.com/');
+  await page.evaluate(() => {
+    const rows = document.querySelectorAll('[data-e2e="conversation-item"]');
+    for (const row of rows) { row.removeAttribute('data-conversation-id'); row.setAttribute('data-is-group', 'true'); row.removeAttribute('data-conversation-type'); }
+    rows[0].__reactFiber$test = { memoizedProps: { conversationData: { groupId: '123456789' } } };
+    rows[1].__reactFiber$test = { memoizedProps: { conversation: { userId: '123456789' } } };
+  });
+  const [group, member] = await page.evaluate(readContactDom);
+  assert.match(group.identityKey, /^group:[0-9a-f]{64}$/);
+  assert.equal(member.identityKey, null);
+});
+
+test('反馈10：消息面板一直隐藏时返回可重试状态，不反复点击入口', async t => {
+  const { page, chat } = await fixture();
+  t.after(() => chat.close());
+  await page.setContent('<button data-e2e="im-entry" hidden>隐藏</button><button data-e2e="im-entry" onclick="window.opens=(window.opens||0)+1">消息</button><div data-e2e="im-dialog" hidden></div>');
+  await assert.rejects(chat.dialog(page, AbortSignal.timeout(9000), { open: true }), error => error.code === 'CHAT_PAGE_NOT_OPEN' && !error.message.includes('locator.waitFor'));
+  assert.equal(await page.evaluate(() => window.opens), 1);
+});
+
+test('新版无编号卡片只在借用的视频页打开当前卡片，引用里的作品不能抢走点击', async t => {
+  for (const markup of ['data-e2e="shared-video-card"', 'class="MessageItemShareAwemecontainer_v2"']) {
+    const { page, chat } = await fixture({ sharedViewer: true });
+    try {
+      await page.locator('[data-e2e="msg-item-content"]').first().evaluate((node, markup) => {
+        node.innerHTML = '<div data-e2e="message-quote"><div class="MessageItemShareAwemecontainer">引用作品</div></div><div ' + markup + ' style="width:100px;height:50px">当前作品</div>';
+      }, markup);
+      chat.controller.source = 'api-chat';
+      chat.controller.limits = () => ({ beforeAction: () => ({ allowed: true }) });
+      const viewer = await shareViewer(page, chat);
+      await viewer.evaluate(() => {
+        const node = document.querySelector('[data-e2e="msg-item-content"]');
+        node.lastElementChild.onclick = () => history.pushState({}, '', '/video/76543212345678901');
+        node.firstElementChild.onclick = () => history.pushState({}, '', '/video/76543212345678902');
+      });
+      const { id } = (await chat.listContacts()).contacts[0];
+      const before = await chat.readConversation(id, { allowed: true });
+      const result = await chat.openSharedVideo(id, before.messages[0].id, { allowed: true });
+      assert.equal(result.videoId, '76543212345678901');
+      assert.equal(await page.locator('[data-e2e="im-dialog"]').count(), 1);
+    } finally { await chat.close(); }
+  }
+});
+
+test('当前会话无未读角标时，新增消息节点也能触发核对，读完后不再触发', async () => {
+  const { page, chat } = await fixture();
+  try {
+    const { contacts } = await chat.listContacts({verifyFollowing:false});
+    const id = contacts[0].id;
+    await chat.readConversation(id, {allowed:true});
+    await page.locator('.unread-count').evaluateAll(nodes => nodes.forEach(node => node.remove()));
+    const poll = () => chat.unreadCounts([id]);
+    assert.equal((await poll()).counts[id], 0);
+    await page.locator('#message-list').evaluate(list => list.insertAdjacentHTML('beforeend', '<div data-e2e="message-row" data-message-id="synthetic-active"><div data-e2e="message-content"><div data-e2e="message-text">合成新消息</div></div></div>'));
+    assert.equal((await poll()).activeChanged, id);
+    assert.equal((await chat.unreadCounts([contacts[1].id])).activeChanged, undefined);
+    await chat.readConversation(id, {allowed:true});
+    assert.equal((await poll()).activeChanged, undefined);
+    assert.equal(await page.evaluate(() => window.sent), 0);
+    assert.equal(await page.evaluate(() => window.previewReads), 0);
+  } finally { await chat.close(); }
+});
+
+test('消息页重新加载后恢复许可通知，多次检查不叠加监听，停止后清理', async () => {
+  const { page, chat } = await fixture();
+  try {
+    const events = [];
+    const id = (await chat.listContacts({verifyFollowing:false})).contacts[0].id;
+    const cleanup = await chat.subscribeIncoming(event => events.push(event), {recipientIds:[id]});
+    const markup = await page.content();
+    await page.route('**/*', route => route.fulfill({ contentType:'text/html', body:markup }));
+    await page.goto('https://www.douyin.com/');
+    const count = () => page.evaluate(() => Object.keys(window.__deepseekIncomingObservers || {}).length);
+    for (let n=0; n<3; n++) await chat.unreadCounts([id]);
+    assert.equal(await count(), 1);
+    await page.locator('.unread-count').first().evaluate(node => node.textContent = '5');
+    await page.waitForTimeout(400);
+    assert.deepEqual(events, [{type:'wake', recipientId:id}]);
+    await cleanup();
+    await chat.unreadCounts([id]);
+    assert.equal(await count(), 0);
+  } finally { await chat.close(); }
+});
+
+test('许可行齐全且监听生效才允许降低空闲切换频率',async()=>{
+  const {page,chat}=await fixture();
+  try{
+    const contacts=(await chat.listContacts({verifyFollowing:false})).contacts;
+    const id=contacts[0].id;
+    await page.locator('.unread-count').evaluateAll(nodes=>nodes.forEach(n=>n.remove()));
+    assert.equal((await chat.unreadCounts([id])).observingAll,undefined);
+    const close=await chat.subscribeIncoming(()=>{}, {recipientIds:[id]});
+    assert.equal((await chat.unreadCounts([id])).observingAll,true);
+    assert.equal((await chat.unreadCounts([id,'conv:'+'0'.repeat(64)])).observingAll,undefined);
+    await close();
+    assert.equal((await chat.unreadCounts([id])).observingAll,undefined);
+  }finally{await chat.close();}
+});
+
+
+test('新回复进程接管原页面时清理旧监听，失去回复锁时保留原监听',async()=>{
+  const {page,chat}=await fixture();
+  try{
+    const [contact]=(await chat.listContacts({verifyFollowing:false})).contacts;
+    const recipientIds=[contact.id], events=[];
+    const count=()=>page.evaluate(()=>Object.keys(window.__deepseekIncomingObservers).length);
+    const old=await chat.subscribeIncoming(()=>events.push('旧'), {recipientIds});
+    assert.equal(await count(),1);
+    await assert.rejects(chat.subscribeIncoming(()=>{}, {recipientIds,assertOwner(){throw new Error('已失去锁');}}),/已失去锁/);
+    assert.equal(await count(),1);
+    const current=await chat.subscribeIncoming(()=>events.push('新'),{recipientIds,assertOwner:()=>true});
+    assert.equal(await count(),1);
+    await old();
+    assert.equal(await count(),1);
+    await page.locator('[data-e2e="conversation-item"][data-deepseek-chat-id]').first().evaluate(row=>{
+      const badge=document.createElement('span');
+      badge.dataset.e2e='unread-count';badge.textContent='88';row.append(badge);
+    });
+    await page.waitForTimeout(450);
+    assert.deepEqual(events,['新']);
+    await current();
+    assert.equal(await count(),0);
+  }finally{await chat.close();}
+});
+
+test('双栏消息面板返回后横向滚动停在半途，恢复列表并核对目标，不重复点击',async()=>{
+  const f=await stackedConversationFixture();
+  try{
+    await f.page.evaluate(()=>{
+      const dialog=document.querySelector('[data-e2e="im-dialog"]');
+      const list=dialog.querySelector('[data-stack-layer="list"]'),chat=dialog.querySelector('[data-stack-layer="chat"]');
+      const stack=document.createElement('div');stack.style.cssText='position:relative;overflow:hidden;width:342px;height:600px;display:flex';
+      dialog.style.cssText+=';width:342px;margin-left:400px';dialog.append(stack);stack.append(list,chat);
+      for(const layer of [list,chat])layer.style.cssText='position:relative;flex:0 0 342px;min-width:0;overflow:hidden;height:600px';
+      const back=chat.querySelector('button');
+      back.addEventListener('click',event=>{event.stopImmediatePropagation();window.stackBackClicks++;stack.scrollLeft=203;},true);
+      for(const row of list.querySelectorAll('[data-e2e="conversation-item"]'))row.addEventListener('click',()=>{stack.scrollLeft=342;});
+      stack.scrollLeft=203;
+    });
+    const contact=(await f.chat.listContacts({verifyFollowing:false})).contacts.find(c=>c.name==='测试乙');
+    const result=await f.chat.readConversation(contact.id,{allowed:true,signal:AbortSignal.timeout(5500)});
+    assert.equal(result.conversation.id,contact.id);
+    assert.deepEqual(await f.page.evaluate(()=>[window.stackBackClicks,window.stackRowClicks,window.sent]),[1,1,0]);
+  }finally{await f.chat.close();}
 });

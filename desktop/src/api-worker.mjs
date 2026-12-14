@@ -79,6 +79,7 @@ export function runApiWorker() {
         if (!server || stopping) throw new Error('独立后台尚未就绪。');
         const { inspectDedicatedVerification } = await import(pathToFileURL(path.join(domainRoot, 'core.mjs')).href);
         result = await inspectDedicatedVerification(message.binding, { signal: AbortSignal.timeout(15000) });
+        if (message.binding && result.status === 'ready' && result.verificationRequired === false) server.watchSchedule?.verificationFinished?.();
       } else if (type === 'stop') {
         await stop();
         result = { stopped: true };

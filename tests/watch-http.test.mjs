@@ -56,3 +56,16 @@ test('软件服务关闭保留另一个DSH入口的owner循环及其视频，显
   assert.equal(native.state().running, true); assert.equal(nativePauses, 0); assert.deepEqual(f.pauses, ['api']); assert.equal(f.closes(), 1);
   const pending = await f.watchService.stop({ explicit: true }); assert.equal(pending.status, 'stopping'); await native.completion; assert.equal(nativePauses, 1);
 });
+
+test('独立软件排程只在原观看页通过验证且模型已配置后放行',async t=>{
+  const f=await fixture(t);
+  let checks=0;
+  f.controller.isWatchReady=async()=>{checks++;return false;};
+  assert.equal(await f.server.watchSchedule.checkWatchVerification(),false);
+  f.controller.isWatchReady=async()=>{checks++;return true;};
+  assert.equal(await f.server.watchSchedule.checkWatchVerification(),true);
+  f.config.apiKey='';
+  assert.equal(await f.server.watchSchedule.checkWatchVerification(),false);
+  assert.equal(checks,2);
+  assert.deepEqual(f.actions,[]);
+});

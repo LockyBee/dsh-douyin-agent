@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -103,4 +104,70 @@ test('未知字段、手写地址和取消动作不进入浏览器；坏历史�
   for (const value of [{ ...f.input(), action: 'unlike' }, { ...f.input(), url: 'https://www.douyin.com/video/12345' }, { ...f.input(), evidenceId: 'invented' }]) await assert.rejects(f.service.react(value, f.controls));
   assert.equal(f.calls.length, 0);
   fs.writeFileSync(f.service.files.ledger, 'broken'); assert.throws(() => f.service.context('12345'), /核对/);
+});
+
+test('不明收据可由本人逐条核对，跨入口恢复其他作品且不重复互动', async t => {
+  for (const outcome of ['confirmed', 'not-sent']) {
+    const f = fixture(t, async (input, { authorize }) => {
+      authorize({ phase: 'before-click', videoId: input.expectedVideoId, action: input.action });
+      authorize.beginDispatch()();
+      return { deliveryUncertain: true };
+    });
+    f.service.configure({ like: true, favorite: true }, { explicit: true });
+    const { operationId } = await f.service.react(f.input('favorite'), f.controls);
+    const other = new VideoReactions({ ...f.options, source: 'dsh' });
+    const review = { operationId, outcome };
+    assert.equal(other.state().needsReview[0].action, 'favorite');
+    assert.throws(() => other.resolve(review));
+    assert.throws(() => other.resolve({ ...review, outcome: 'retry' }, { explicit: true }));
+    assert.throws(() => other.resolve({ ...review, videoId: 'bad' }, { explicit: true }));
+    fs.writeFileSync(other.files.send, JSON.stringify({ pid: process.pid }));
+    assert.throws(() => other.resolve(review, { explicit: true }), /正在处理/);
+    fs.unlinkSync(other.files.send);
+    assert.equal(other.resolve(review, { explicit: true }).paused, false);
+    assert.throws(() => other.resolve(review, { explicit: true }));
+    assert.equal(f.service.state().needsReview.length, 0);
+    assert.equal(f.service.ledger().operations[0].status, 'uncertain');
+    assert.equal(f.service.ledger().operations[0].resolution.outcome, outcome);
+    assert.equal(f.service.context('67890').favorite, true);
+    assert.equal(f.service.context('12345').favorite, false);
+    assert.equal((await f.service.react(f.input('favorite'), f.controls)).skipped, true);
+    await other.close();
+  }
+});
+
+test('最终输入许可只能用一次，申请点击但没有进入发送阶段不能确认成功', async t => {
+  for (const mode of ['unused', 'repeat', 'contradiction']) {
+    const f = fixture(t, async (input, { authorize }) => {
+      authorize({ phase: 'before-click', videoId: input.expectedVideoId, action: input.action });
+      if (mode !== 'unused') authorize.beginDispatch()();
+      if (mode === 'repeat') assert.throws(() => authorize.beginDispatch(), /唯一/);
+      return { action: input.action, videoId: input.expectedVideoId, verified: true, active: true, deliveryUncertain: mode === 'contradiction' };
+    });
+    f.service.configure({ like: true, favorite: false }, { explicit: true });
+    const result = await f.service.react(f.input(), f.controls);
+    assert.equal(result.confirmed, mode === 'repeat');
+    assert.equal(f.service.state().paused, mode !== 'repeat');
+  }
+});
+
+test('退出后仅能核对与旧进程锁一致的互动，保留原锁和点击前记录', async t => {
+  const f = fixture(t);
+  const worker = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+  assert.equal(worker.status, 0);
+  const item = { operationId: 'interrupted', videoId: '12345', status: 'clicking', action: 'like' };
+  const input = { operationId: item.operationId, outcome: 'not-sent' };
+  fs.writeFileSync(f.service.files.ledger, JSON.stringify({ version: 1, operations: [item] }));
+  for (const owner of [{ pid: worker.pid, token: 'other' }, { pid: process.pid, token: item.operationId }]) {
+    fs.writeFileSync(f.service.files.send, JSON.stringify(owner));
+    assert.throws(() => f.service.resolve(input, { explicit: true }));
+    assert.equal(f.service.state().paused, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(f.service.files.send)), owner);
+  }
+  fs.writeFileSync(f.service.files.send, JSON.stringify({ pid: worker.pid, token: item.operationId }));
+  assert.equal(f.service.state().needsReview.length, 1);
+  assert.equal(f.service.resolve(input, { explicit: true }).paused, false);
+  assert.equal(f.service.ledger().operations[0].status, 'clicking');
+  assert.equal(fs.readdirSync(f.stateDir).filter(n => n.startsWith('reactions-send.guard.recovered-')).length, 1);
+  assert.equal(f.calls.length, 0);
 });

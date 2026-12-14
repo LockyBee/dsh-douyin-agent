@@ -4,28 +4,102 @@ import { readPageState } from './core.mjs';
 import { readCommentSelfIdentity } from './comment-browser.mjs';
 
 // 只接受同作品内有明确开关语义的控件；图标颜色和点赞数字不代表本人状态。
-export function readReactionTarget({ action, expectedVideoId, token, mark = false }) {
+export function readReactionTarget({ action, expectedVideoId, token, mark = false, install = null }, readSelf) {
   if (location.origin !== 'https://www.douyin.com' || !['like', 'favorite'].includes(action) || !/^\d{1,64}$/.test(expectedVideoId)) return null;
   const visible = node => { const r = node.getBoundingClientRect(), s = getComputedStyle(node); return r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth && s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity) !== 0; };
   const excluded = '[data-e2e="im-dialog"],[data-e2e="comment-item"],[data-e2e="comment-list"],[data-e2e="danmaku-container"]';
   const names = action === 'like' ? ['点赞', '取消点赞'] : ['收藏', '取消收藏'];
-  const roots = [...document.querySelectorAll('[data-aweme-id],[data-video-id]')].filter(node => (node.getAttribute('data-aweme-id') || node.getAttribute('data-video-id')) === expectedVideoId && visible(node) && !node.closest(excluded));
-  const candidates = [...new Set(roots.flatMap(root => [...root.querySelectorAll('button,[role="button"],[aria-label],[title]')]))].filter(node => {
-    if (!visible(node) || node.closest(excluded) || node.matches('[disabled],[aria-disabled="true"]')) return false;
-    const owner = node.closest('[data-aweme-id],[data-video-id]');
+  const marker = action === 'like' ? 'video-player-digg' : 'video-player-collect';
+  const idFields = ['data-e2e-vid', 'data-e2e-aweme-id', 'data-aweme-id', 'data-video-id'];
+  const ownerSelector = idFields.map(key => '[' + key + ']').join(',');
+  const ownerOf = node => {
+    const owner = node.closest(ownerSelector);
+    if (!owner || !visible(owner)) return null;
+    for (let item = owner; item; item = item.parentElement?.closest(ownerSelector)) {
+      if (idFields.some(key => item.hasAttribute(key) && item.getAttribute(key) !== expectedVideoId)) return null;
+    }
+    return owner;
+  };
+  const find = () => {
+    const nodes = [...document.querySelectorAll('button,[role="button"],[aria-label],[title],[data-e2e="' + marker + '"]')].filter(node => {
+      const kind = node.getAttribute('data-e2e');
+      if (kind !== marker && !names.includes(node.getAttribute('aria-label') || node.getAttribute('title'))) return false;
+      if (['video-player-digg', 'video-player-collect'].includes(kind) && kind !== marker) return false;
+      return visible(node) && !node.closest(excluded) && !node.closest('[disabled],[aria-disabled="true"]') && ownerOf(node);
+    });
+    return nodes.length === 1 ? nodes[0] : null;
+  };
+  const stateOf = node => {
+    const modern = node.getAttribute('data-e2e') === marker;
+    const values = new Set();
     const name = node.getAttribute('aria-label') || node.getAttribute('title');
-    return owner && (owner.getAttribute('data-aweme-id') || owner.getAttribute('data-video-id')) === expectedVideoId && names.includes(name);
-  });
-  if (candidates.length !== 1) return null;
-  const node = candidates[0], name = node.getAttribute('aria-label') || node.getAttribute('title'), pressed = node.getAttribute('aria-pressed');
-  if (pressed !== null && !['true', 'false'].includes(pressed)) return null;
-  const active = name === names[1];
-  if (!active && pressed !== 'false') return null;
-  if (pressed !== null && (pressed === 'true') !== active) return null;
+    if (name && !names.includes(name)) return null;
+    if (name === names[1]) values.add(true);
+    for (const key of modern ? ['aria-pressed', 'aria-checked', 'data-active', 'data-selected', action === 'like' ? 'data-digged' : 'data-collected'] : ['aria-pressed']) {
+      const value = node.getAttribute(key);
+      if (value === null) continue;
+      if (value === 'true' || (key.startsWith('data-') && value === '1')) values.add(true);
+      else if (value === 'false' || (key.startsWith('data-') && value === '0')) values.add(false);
+      else return null;
+    }
+    if (modern) {
+      const state = node.getAttribute('data-e2e-state');
+      if (state !== null) {
+        const off = action === 'like' ? 'video-player-no-digged' : 'video-player-no-collect';
+        const on = action === 'like' ? 'video-player-is-digged' : 'video-player-is-collected';
+        if (state === off) values.add(false);
+        else if (state === on) values.add(true);
+        else return null;
+      }
+      const keys = Object.getOwnPropertyNames(node).filter(key => key.startsWith('__reactProps$'));
+      if (keys.length > 1) return null;
+      const props = keys.length && Object.getOwnPropertyDescriptor(node, keys[0])?.value;
+      for (const key of action === 'like' ? ['isDigged', 'userDigged'] : ['isCollected', 'userCollected']) {
+        const value = props && Object.getOwnPropertyDescriptor(props, key)?.value;
+        if (typeof value === 'boolean') values.add(value);
+      }
+    }
+    if (values.size !== 1 || name === names[0] && values.has(true)) return null;
+    return values.has(true);
+  };
+  const node = find();
+  if (!node) return null;
+  const active = stateOf(node);
+  if (active === null) return null;
   const rectangle = node.getBoundingClientRect();
   if (mark) node.setAttribute('data-dafeiyu-reaction', token);
+  if (install) {
+    if (active || node.getAttribute('data-dafeiyu-reaction') !== token) return false;
+    const originalOwner = ownerOf(node);
+    const sameAccount = () => {
+      const self = readSelf?.();
+      return self?.ready === true && self.ownProfileId === install.account;
+    };
+    if (!sameAccount()) return false;
+    let clicked = false;
+    const guard = event => {
+      const rect = node.getBoundingClientRect();
+      const samePoint = ['x', 'y', 'width', 'height'].every(key => Math.abs(rect[key] - install.rectangle[key]) <= 0.5);
+      const blocked = [...document.querySelectorAll('[data-e2e="im-dialog"],iframe[src*="captcha"],[id^="captcha_container"],[data-e2e="captcha-container"]')].some(visible);
+      const valid = event.isTrusted && node.isConnected && !clicked && !blocked && samePoint
+        && originalOwner === ownerOf(node) && find() === node && stateOf(node) === false
+        && sameAccount();
+      if (!valid) { event.preventDefault(); event.stopImmediatePropagation(); }
+      else if (event.type === 'click') clicked = true;
+    };
+    const types = ['pointerdown', 'mousedown', 'click'];
+    for (const type of types) node.addEventListener(type, guard, true);
+    window.__dafeiyuReactionGuards ||= new Map();
+    const cleanup = () => { for (const type of types) node.removeEventListener(type, guard, true); };
+    cleanup.dispatched = () => clicked;
+    window.__dafeiyuReactionGuards.set(token, cleanup);
+    return true;
+  }
   return { action, videoId: expectedVideoId, active, rectangle: { x: rectangle.x, y: rectangle.y, width: rectangle.width, height: rectangle.height } };
 }
+
+// 与评论共用本人身份核对，在页面内同步复核每一次按下和点击。
+const installReactionGuard = new Function('request', `return (${readReactionTarget.toString()})(request, (${readCommentSelfIdentity.toString()}));`);
 
 export async function reactToVideo(controller, { action, expectedVideoId }, { signal, authorize } = {}) {
   if (!controller?.withPage || typeof authorize !== 'function') throw new Error('点赞收藏缺少可信浏览器入口。');
@@ -52,32 +126,14 @@ export async function reactToVideo(controller, { action, expectedVideoId }, { si
       if (await check('monitor') !== account) throw new Error('互动前登录账号已变化。');
       const locator = page.locator(`[data-dafeiyu-reaction="${token}"]`);
       if (await locator.count() !== 1) throw new Error('互动目标已变化。');
-      const installed = await page.evaluate(input => {
-        const node = document.querySelector(`[data-dafeiyu-reaction="${input.token}"]`);
-        if (!node) return false;
-        const originalOwner = node.closest('[data-aweme-id],[data-video-id]');
-        const name = node.getAttribute('aria-label') || node.getAttribute('title');
-        const pressed = node.getAttribute('aria-pressed');
-        const selfLink = document.querySelector('.tab-user_self a[href]')?.getAttribute('href');
-        try { const self = new URL(selfLink, location.origin); if (self.origin !== location.origin || self.pathname !== `/user/${input.account}`) return false; } catch { return false; }
-        let clicked = false;
-        const guard = event => {
-          const owner = node.closest('[data-aweme-id],[data-video-id]'), rect = node.getBoundingClientRect();
-          const samePoint = ['x', 'y', 'width', 'height'].every(key => Math.abs(rect[key] - input.rectangle[key]) <= 0.5);
-          const valid = event.isTrusted && node.isConnected && originalOwner === owner && (owner?.getAttribute('data-aweme-id') || owner?.getAttribute('data-video-id')) === input.expectedVideoId && (node.getAttribute('aria-label') || node.getAttribute('title')) === name && node.getAttribute('aria-pressed') === pressed && name === (input.action === 'like' ? '点赞' : '收藏') && selfLink && selfLink === document.querySelector('.tab-user_self a[href]')?.getAttribute('href') && samePoint && !document.querySelector('[data-e2e="im-dialog"],iframe[src*="captcha"]') && !clicked;
-          if (!valid) { event.preventDefault(); event.stopImmediatePropagation(); }
-          else if (event.type === 'click') clicked = true;
-        };
-        for (const type of ['pointerdown', 'mousedown', 'click']) node.addEventListener(type, guard, true);
-        window.__dafeiyuReactionGuards ||= new Map();
-        window.__dafeiyuReactionGuards.set(input.token, () => { for (const type of ['pointerdown', 'mousedown', 'click']) node.removeEventListener(type, guard, true); });
-        return true;
-      }, { ...request, account, rectangle: target.rectangle });
+      const installed = await page.evaluate(installReactionGuard, { ...request, install: { account, rectangle: target.rectangle } });
       if (!installed || await check('monitor') !== account) throw new Error('互动目标或账号已变化。');
       if (await authorize({ phase: 'before-click', videoId: expectedVideoId, action }) !== true) throw new Error('最终互动授权已撤回。');
       releaseDispatch = authorize.beginDispatch?.();
       clicked = true;
       try { await locator.click({ timeout: 2000 }); } finally { releaseDispatch?.(); releaseDispatch = null; }
+      const dispatched = await page.evaluate(key => window.__dafeiyuReactionGuards?.get(key)?.dispatched?.() === true, token);
+      if (!dispatched) return { action, videoId: expectedVideoId, active: null, verified: false, deliveryUncertain: true };
       for (let sample = 0; sample < 8; sample++) {
         if (await check('monitor') !== account) throw new Error('互动后账号已变化，未确认结果。');
         const after = await page.evaluate(readReactionTarget, request);

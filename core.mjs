@@ -267,17 +267,25 @@ async function processBirthTime(pid) {
   const executable = win ? path.join(process.env.SystemRoot || 'C:/Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : 'ps';
   const args = win ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', '$p=[System.Diagnostics.Process]::GetProcessById([int]$env:DOUYIN_PROBE_PID); ([DateTimeOffset]$p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()'] : ['-p', String(pid), '-o', 'lstart='];
   try {
-    const stdout = await new Promise((resolve, reject) => execFile(executable, args, { env: { ...process.env, DOUYIN_PROBE_PID: String(pid) }, windowsHide: true, timeout: 8000, maxBuffer: 2048 }, (error, output) => error ? reject(error) : resolve(output)));
+    const env = { ...process.env, ...(win ? { DOUYIN_PROBE_PID: String(pid) } : { LC_ALL: 'C' }) };
+    const stdout = await new Promise((resolve, reject) => execFile(executable, args, { env, windowsHide: true, timeout: 8000, maxBuffer: 2048 }, (error, output) => error ? reject(error) : resolve(output)));
     const value = win ? Number(String(stdout).trim()) : Date.parse(String(stdout).trim());
     return Number.isFinite(value) && value > 0 ? value : null;
   } catch { return null; }
 }
-export async function dedicatedHostPlan(state, { profile, port, endpointReady = false, processAlive = alive, readProcessBirth = processBirthTime } = {}) {
+export async function dedicatedHostPlan(state, { profile, port, endpointReady = false, signal, processAlive = alive, readProcessBirth = processBirthTime } = {}) {
   let owned = sameBrowserProfile(state?.profile, profile) && state?.port === port && Number.isSafeInteger(state?.pid) && state.pid > 0 && processAlive(state.pid);
   if (owned) {
-    const birth = await readProcessBirth(state.pid);
-    if (!Number.isFinite(birth)) return 'unverified';
-    if (Number.isFinite(birth) && (!Number.isFinite(state.startedAt) || birth > state.startedAt + 100)) owned = false;
+    let birth = await readProcessBirth(state.pid);
+    aborted(signal);
+    if (!Number.isFinite(birth) && processAlive(state.pid)) {
+      await wait(125, signal);
+      birth = await readProcessBirth(state.pid);
+      aborted(signal);
+    }
+    owned = processAlive(state.pid);
+    if (owned && !Number.isFinite(birth)) return 'unverified';
+    owned &&= Number.isFinite(state.startedAt) && birth <= state.startedAt + 100;
   }
   if (endpointReady) return owned && state.ready === true ? 'connect' : 'foreign';
   return owned ? 'wait' : 'launch';
@@ -294,7 +302,7 @@ export function readVerificationPage(pageLabels = null, readWatchState) {
   if (location.origin !== 'https://www.douyin.com'
     && !(location.origin === 'https://live.douyin.com' && /^\/\d{4,30}\/?$/.test(location.pathname))) return null;
   if (pageLabels && !pageLabels.includes(window.name)) return null;
-  const watch = pageLabels ? readWatchState() : null;
+  const watch = pageLabels ? readWatchState({ verificationOnly: true }) : null;
   const visible = element => {
     const bounds = element.getBoundingClientRect(), style = getComputedStyle(element);
     return bounds.width > 0 && bounds.height > 0 && bounds.bottom > 0 && bounds.right > 0
@@ -335,7 +343,7 @@ export async function inspectDedicatedVerification(binding, { signal, profile = 
   const hostKey = typeof socket === 'string' && socket.startsWith(`ws://127.0.0.1:${port}/devtools/browser/`)
     ? JSON.stringify([ownerFile, owner.pid, owner.startedAt, owner.instanceId, socket]) : null;
   if (!hostKey || hostKey !== verifiedInspectionHost) {
-    const plan = await dedicatedHostPlan(owner, { profile, port, endpointReady: true });
+    const plan = await dedicatedHostPlan(owner, { profile, port, endpointReady: true, signal });
     if (plan !== 'connect') return { status: binding ? 'session-changed' : 'browser-unavailable' };
     verifiedInspectionHost = hostKey;
   }
@@ -433,8 +441,10 @@ async function endpoint(signal, { profile = PROFILE, directory = CONTROL, port =
     for (;;) {
       aborted(signal);
       const state = optionalRecord(stateFile);
-      const plan = await dedicatedHostPlan(state, { profile, port, endpointReady: await version(port) });
-      if (plan === 'unverified') throw Object.assign(new Error('专用浏览器宿主启动时间暂时无法核实，请稍后重试或运行一键自检；未重复打开窗口。'), { code: 'BROWSER_HOST_IDENTITY_UNVERIFIED' });
+      const endpointReady = await version(port);
+      aborted(signal);
+      const plan = await dedicatedHostPlan(state, { profile, port, endpointReady, signal });
+      if (plan === 'unverified') throw Object.assign(new Error('暂时连不上专用浏览器，稍后可点「继续观看」。'), { code: 'BROWSER_HOST_IDENTITY_UNVERIFIED' });
       if (plan === 'foreign') throw new Error(`${port} 端口不属于本工具的专用浏览器，请先释放端口。`);
       if (authorizeBackgroundLaunch && plan === 'launch') {
         await authorizeBackgroundLaunch();
@@ -451,7 +461,7 @@ async function endpoint(signal, { profile = PROFILE, directory = CONTROL, port =
 }
 
 // 此函数仅读取网页 DOM 和 HTMLVideoElement，不调用抖音私有接口。
-export function readPageState() {
+export function readPageState(options) {
   const directLive=location.origin==='https://live.douyin.com'&&/^\/\d{4,30}\/?$/.test(location.pathname);
   if(location.origin!=='https://www.douyin.com'&&!directLive) return {
     url:null,title:null,video:null,searchResults:[],visibleText:'',loginRequired:false,verificationRequired:false,
@@ -468,6 +478,21 @@ export function readPageState() {
   };
   const privateArea='[data-e2e="im-dialog"],[data-e2e="conversation-item"]';
   const privateChatVisible=[...document.querySelectorAll('[data-e2e="im-dialog"]')].some(visible);
+  if (options?.verificationOnly === true) {
+    // 验证轮询只需要阻断信号，不提取作者、作品、搜索结果或聊天内容。
+    let loginRequired = false, verificationRequired = false;
+    for (const element of document.querySelectorAll('body *')) {
+      if (element.childElementCount || element.closest(privateArea)) continue;
+      const text = element.textContent || '';
+      const login = /扫码登录|验证码登录|登录后即可|手机扫码登录/.test(text);
+      const verify = /请完成下方验证|请完成验证|安全验证|拖动滑块/.test(text);
+      if ((login || verify) && visible(element)) {
+        loginRequired ||= login;
+        verificationRequired ||= verify;
+      }
+    }
+    return { privateChatVisible, loginRequired, verificationRequired, unsupportedPage: false };
+  }
   const videoVisible = element => {
     if(!visible(element))return false;
     for(let node=element;node;node=node.parentElement)if(Number(getComputedStyle(node).opacity)===0)return false;
@@ -496,8 +521,10 @@ export function readPageState() {
     }
     const links = [...(container?.querySelectorAll('a[href]') ?? [])].filter(e=>visible(e)&&!e.closest(privateArea));
     const playerId=/(?:^|\s)video_(\d+)(?:\s|$)/.exec(element.closest('[data-e2e="player-container"]')?.className??'')?.[1],activeId=/(?:^|\s)video_(\d+)(?:\s|$)/.exec(activeContainer?.className??'')?.[1];
-    videoIdentityConflict=Boolean(playerId&&activeId&&playerId!==activeId);
-    const id = videoIdentityConflict?null:playerId || activeId || links.map(e=>workId(e.href)).find(Boolean) || workId(location.href) || null;
+    const feedId = element.closest('[data-e2e-aweme-id]')?.getAttribute('data-e2e-aweme-id');
+    const itemId = /^\d{1,64}$/.test(feedId || '') ? feedId : null;
+    videoIdentityConflict = new Set([playerId, activeId, itemId].filter(Boolean)).size > 1;
+    const id = videoIdentityConflict?null:playerId || activeId || itemId || links.map(e=>workId(e.href)).find(Boolean) || workId(location.href) || null;
     const authorElement = links.find(e => /\/user\//.test(e.href)) || [...(container?.querySelectorAll('span,div')??[])].find(e=>e.childElementCount===0 && /^@/.test(clean(e.textContent)) && visible(e));
     const titleElement = container?.querySelector('[data-e2e="video-desc"],[data-e2e="video-title"],[data-e2e="detail-video-info"],[class*="video-info-detail"]');
     const detailAuthor=container?.querySelector('[data-e2e="related-video"]')?.innerText?.split('\n').map(clean).find(Boolean);
@@ -889,6 +916,14 @@ export class BrowserController {
     const mode = await this.getWatchMode();
     return mode.applyBrowser(await this.connectExistingBrowser(), { minimize });
   }
+  async isWatchReady() {
+    if (!['api','dsh'].includes(this.source)) return false;
+    const state = await inspectDedicatedVerification(undefined, {
+      profile: this.browserProfile, controlDir: this.controlDirectory, port: this.browserPort,
+      pageSource: this.source, signal: AbortSignal.timeout(10_000),
+    });
+    return state.status === 'ready' && state.verificationRequired === false;
+  }
   async connectExistingBrowser({ signal } = {}) {
     if (this.browser?.isConnected()) return this.browser;
     let owner;
@@ -906,14 +941,18 @@ export class BrowserController {
     this.page = null;
     return this.browser;
   }
+  trackOperation(operation) {
+    // 调用方取得完整结果，空闲队列不再持有截图、附件或失败对象。
+    this.queue = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
   startBackgroundBrowser({ signal, authorizePrepare }) {
     const operation = this.queue.catch(() => {}).then(async () => {
       await authorizePrepare();
       aborted(signal);
       return this.browser?.isConnected() ? this.browser : this.launchBrowser(signal, { authorizeBackgroundLaunch: authorizePrepare });
     });
-    this.queue = operation;
-    return operation;
+    return this.trackOperation(operation);
   }
   releaseIdlePreparePage({signal,authorizePrepare}={}) {
     const operation=this.queue.catch(()=>{}).then(async()=>{
@@ -928,7 +967,7 @@ export class BrowserController {
         }finally{releaseLauncher();}
       }finally{releaseClaim();}
     });
-    this.queue=operation;return operation;
+    return this.trackOperation(operation);
   }
 
   openBrowser({ signal, modeChange, exchange = false } = {}) {
@@ -971,7 +1010,7 @@ export class BrowserController {
         } };
       } finally { for (const release of releases.reverse()) release(); }
     });
-    this.queue = operation; return operation;
+    return this.trackOperation(operation);
   }
   async connect(signal, { launch = true, create = true, authorizePrepare } = {}) {
     aborted(signal);
@@ -1115,7 +1154,7 @@ export class BrowserController {
         return await callback(page,signal);
       }finally{signal?.removeEventListener('abort',onAbort);release();}
     });
-    this.queue=operation;return operation;
+    return this.trackOperation(operation);
   }
   execute(name, args = {}, { signal, humanAuthorized = false, autonomousRunId, expectedVideoId, expectedImageKey, advanceImage=false, expectedLiveRoomId, expectedLivePreviewKey, enterLive=false, exitLive=false, sharedCaptureMode } = {}) {
     const definition = TOOL_DEFINITIONS.find(tool=>tool.name===name);
@@ -1206,8 +1245,8 @@ export class BrowserController {
         aborted(signal);
         if (['api', 'dsh'].includes(this.source)) {
           const mode = await this.getWatchMode();
-          await mode.apply(this.page);
-          if (mode.state().silent) {
+          const appliedMode = await mode.apply(this.page);
+          if (mode.state().silent && appliedMode?.executionMode !== 'background') {
             await mode.applyBrowser(this.browser, { minimize: true });
           }
         }
@@ -1264,7 +1303,7 @@ export class BrowserController {
       } finally { signal?.removeEventListener('abort',onAbort); release(); }
       } finally { await releaseNativeLease?.(); }
     });
-    this.queue=operation; return operation;
+    return this.trackOperation(operation);
   }
   async currentVideo() {
     const index = await this.page.locator('video').evaluateAll(videos=>videos.map((video,index)=>{
@@ -1300,7 +1339,9 @@ export class BrowserController {
           const active=video.closest('[data-e2e="feed-active-video"],[data-e2e="video-detail"]');let root=active;
           if(!root){root=video.parentElement;for(let i=0;root?.parentElement&&i<8;i++){if(root.querySelector('[class*="video-info-detail"]'))break;root=root.parentElement;}}
           const playerId=/(?:^|\s)video_(\d+)(?:\s|$)/.exec(video.closest('[data-e2e="player-container"]')?.className??'')?.[1],activeId=/(?:^|\s)video_(\d+)(?:\s|$)/.exec(active?.className??'')?.[1];
-          const id=playerId&&activeId&&playerId!==activeId?null:playerId||activeId||[...(root?.querySelectorAll('a[href]')??[])].filter(link=>visible(link)&&!link.closest(privateArea)).map(link=>workId(link.href)).find(Boolean)||workId(location.href);
+          const feedId = video.closest('[data-e2e-aweme-id]')?.getAttribute('data-e2e-aweme-id');
+          const itemId = /^\d{1,64}$/.test(feedId || '') ? feedId : null;
+          const id=new Set([playerId,activeId,itemId].filter(Boolean)).size>1?null:playerId||activeId||itemId||[...(root?.querySelectorAll('a[href]')??[])].filter(link=>visible(link)&&!link.closest(privateArea)).map(link=>workId(link.href)).find(Boolean)||workId(location.href);
           const r=video.getBoundingClientRect(),area=Math.max(0,Math.min(innerWidth,r.right)-Math.max(0,r.left))*Math.max(0,Math.min(innerHeight,r.bottom)-Math.max(0,r.top));
           return{video,id:typeof id==='string'&&/^\d{1,64}$/.test(id)?id:null,area};
         });
@@ -1818,7 +1859,6 @@ export class BrowserController {
   }
   async close() {
     const errors=[];
-    this.storyboardFrames?.clear();
     try {this.cancelLimitsWatch?.();}catch(error){errors.push(error);}this.cancelLimitsWatch=null;
     if(this.limitsEnabled)try{
       const limits=this.limits(),owner=typeof limits.stateDir==='string'?optionalRecord(path.join(limits.stateDir,'watch-loop.lock')):null;
@@ -1826,6 +1866,7 @@ export class BrowserController {
       if(!otherWatching)await this.pauseForLimits();
     }catch(error){errors.push(error);}
     await this.queue.catch(()=>{});
+    this.storyboardFrames?.clear();
     try{await this.browser?.close();}catch(error){errors.push(error);}
     for(const [pending,method] of [[this.sparkPromise,'close'],[this.reactionsPromise,'close'],[this.commentsPromise,'close'],[this.commenterPromise,'close'],[this.chatPromise,'close'],[this.forwarderPromise,'close']]) {
       if(pending)try{await pending.then(service=>service[method]?.());}catch(error){errors.push(error);}

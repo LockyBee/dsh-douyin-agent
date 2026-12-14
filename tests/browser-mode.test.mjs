@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
-import { BrowserMode, browserExecutionMode } from '../browser-mode.mjs';
+import { BrowserMode, browserExecutionMode, ownedBrowserExecutionMode } from '../browser-mode.mjs';
 import { runBrowserHost } from '../browser-host.mjs';
 
 function temp(t) { const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dy-browser-mode-')); t.after(() => fs.rmSync(root, { recursive: true, force: true })); return root; }
@@ -45,4 +45,43 @@ test('实际宿主按明确模式启动 persistent Edge，并记录同一模式�
   let called = false;
   const result = await runBrowserHost({ profile: 'unused', controlDir: 'unused', port: 19320, mode: 'invalid', chromiumImpl: { launchPersistentContext: async () => { called = true; } } });
   assert.equal(result.exitCode, 2); assert.equal(called, false);
+});
+
+test('Linux有窗口进程归属使用同一个PID、父进程、资料目录和调试端口', async () => {
+  const owner = { mode: 'visible', ready: true, headless: false, pid: 70, profile: '/tmp/douyin Test', port: 19320 };
+  const cmdline = ['/opt/google/chrome/chrome', '--user-data-dir=/tmp/douyin Test', '--remote-debugging-port=19320'].join('\0') + '\0';
+  const checked = async (overrides = {}) => {
+    const browser = { newBrowserCDPSession: async () => ({ send: async method => {
+      if (method === 'Browser.getBrowserCommandLine') throw Error('命令行未暴露');
+      if (method === 'Browser.getVersion') return { userAgent: 'Chrome/158.0.0.0' };
+      assert.equal(method, 'SystemInfo.getProcessInfo');
+      return { processInfo: [{ type: 'browser', id: 71 }] };
+    }, detach: async () => {} }) };
+    return ownedBrowserExecutionMode(browser, overrides.owner || owner, undefined, {
+      platform: 'linux',
+      readProcFile: async file => file === '/proc/71/status' ? `Name:\tchrome\nPPid:\t${overrides.parent ?? 70}\n` : file === '/proc/71/cmdline' ? overrides.cmdline ?? cmdline : assert.fail(file),
+      readProcLink: async file => { assert.equal(file, '/proc/71/exe'); return overrides.exe ?? '/opt/google/chrome/chrome'; },
+    });
+  };
+  assert.equal(await checked(), 'visible');
+  assert.equal(await checked({ owner: { ...owner, profile: '/tmp/douyin' }, cmdline: '/opt/microsoft/msedge/msedge --user-data-dir=/tmp/douyin --remote-debugging-port=19320', exe: '/opt/microsoft/msedge/msedge' }), 'visible');
+  assert.equal(await checked({ owner: { ...owner, port: 19321 } }), 'unknown');
+  assert.equal(await checked({ parent: 99 }), 'unknown');
+  assert.equal(await checked({ cmdline: cmdline + '--headless=new\0' }), 'unknown');
+  assert.equal(await checked({ exe: '/tmp/unrelated' }), 'unknown');
+});
+
+test('Linux插件启动使用Chrome，显式选择Edge仍可用，Windows保留Edge', async t => {
+  for (const [platform, env, expected] of [['linux', {}, 'chrome'], ['linux', { DOUYIN_BROWSER: 'msedge' }, 'msedge'], ['win32', { DOUYIN_BROWSER: 'chrome' }, 'msedge']]) {
+    const controlDir = temp(t);
+    const context = new EventEmitter();
+    Object.assign(context, { pages: () => [], newCDPSession: async () => ({}), close: async () => context.emit('close') });
+    const result = await runBrowserHost({
+      profile: path.join(controlDir, 'profile'), controlDir, port: 19320, platform, env,
+      chromiumImpl: { launchPersistentContext: async (_, options) => { assert.equal(options.channel, expected); return context; } },
+      probeInstallation: async () => ({}), logger: { log() {}, error() {} }, processImpl: { pid: process.pid, on() {}, exit() {} },
+    });
+    assert.equal(result.started, true);
+    await context.close();
+  }
 });

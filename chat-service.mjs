@@ -1,3 +1,4 @@
+import { setTimeout as waitForBurst } from 'node:timers/promises';
 import { bindMemoryContact } from './runtime-conversation-memory.mjs';
 import { readFriendInteractionsEnabled, acquireFriendInteractionDispatch } from './friend-interactions-guard.mjs';
 import fs from 'node:fs';
@@ -77,8 +78,20 @@ function verifiedAuthorizedContact(stored, current) {
 }
 const contentOf=messages=>messages.map(message=>({id:message.id,fingerprint:messageFingerprint(message)}));
 const unresolvedManual=mark=>mark.accountActionRequired===true?1:0;
-const waitingEvidenceCount = mark => mark.autoBacklog?.state === 'waiting-evidence' ? (mark.unanswered ?? []).filter(isOpenBacklogRecord).length : 0;
-const autoPendingCount=mark=>(mark.unanswered||[]).filter(isOpenBacklogRecord).length-waitingEvidenceCount(mark)+(['inflight','delivery-uncertain'].includes(mark.status)&&mark.pending?.incoming?.length&&!mark.pending.backlogAuthorization?1:0);
+function dispatchUncertain(item) {
+  return item.legacyUncertain === true || item.recoveryEvidence?.beforeDispatch === false
+    || ['sending','delivery-uncertain'].includes(item.phase)
+    || ['reserved','uncertain'].includes(item.autoAttempt?.state);
+}
+// 仅归档明确未发的旧待答。发送结果不明的记录仍须保留回执核对与防重保护。
+function archivedUnsent(item) {
+  if (!isOpenBacklogRecord(item) || dispatchUncertain(item)) return false;
+  const at = Date.parse(item.skippedAt || item.at);
+  return Number.isFinite(at) && Date.now() - at >= 24 * 60 * 60_000;
+}
+const automaticRecord = item => isOpenBacklogRecord(item) && !archivedUnsent(item);
+const waitingEvidenceCount = mark => mark.autoBacklog?.state === 'waiting-evidence' ? (mark.unanswered ?? []).filter(automaticRecord).length : 0;
+const autoPendingCount=mark=>(mark.unanswered||[]).filter(automaticRecord).length-waitingEvidenceCount(mark)+(['inflight','delivery-uncertain'].includes(mark.status)&&mark.pending?.incoming?.length&&!mark.pending.backlogAuthorization?1:0);
 const unansweredReason=item=>typeof item?.reason==='string'&&item.reason.trim()?item.reason.trim().slice(0,200):({
   unqualified:'新消息尚未取得可靠的新到达资格，未自动回复。',
   'unsupported-media':'消息附件未能可靠读取，未推断内容。',
@@ -235,9 +248,10 @@ export class ChatService {
     this.policy = validatePolicy(load(this.policyFile, basePolicy()));
     this.watermarks = load(this.watermarkFile, { version: 1, contacts: {}, days: {} });
     this.running = false; this.busy = false; this.timer = null; this.abort = null; this.starting = null; this.runId = null; this.heartbeat = null; this.ownershipLost = false;
-    this.pollRequested = false; this.pollScheduled = null; this.incomingPriority = new Set(); this.incomingUnsubscribe = null; this.notificationsTask = null; this.notificationCleanup = null; this.lastFullScanAt = 0; this.unreadProbeUnavailable = false;
+    this.pollRequested = false; this.pollScheduled = null; this.incomingPriority = new Set(); this.readRetries = new Map(); this.incomingUnsubscribe = null; this.notificationsTask = null; this.notificationCleanup = null; this.lastFullScanAt = 0; this.unreadProbeUnavailable = false;
     this.browserWaitError = null;
     this.events = [];
+    this.activeGenerations = new Map(); this.burstUntil = new Map();
     this.replyQualifications = new Map(); this.supersededQualifications = new Map();
     this.groupVideos = groupVideoInbox ?? (typeof observeSharedWork === 'function' && videoLimits && typeof agent.inspectSharedVideo === 'function' ? new GroupVideoInbox({ stateDir }) : null);
     if (!fs.existsSync(this.watermarkFile)) initialize(this.watermarkFile, this.watermarks);
@@ -390,7 +404,7 @@ export class ChatService {
   unanswered() {
     const policy=validatePolicy(load(this.policyFile,this.policy)),watermarks=load(this.watermarkFile,this.watermarks),records=unansweredItems(watermarks,policy).filter(entry=>isOpenBacklogRecord(entry.item));
     records.sort((left,right)=>(Date.parse(left.item.at||left.item.skippedAt)||0)-(Date.parse(right.item.at||right.item.skippedAt)||0)||left.recordId.localeCompare(right.recordId));
-    const items=records.map(({contact,item,recordId})=>{const preview=unansweredPreview(item),types=[...new Set((item.incoming||[]).map(messageKind))];return{recordId,contactId:contact.id,contactName:contact.name||'许可会话',at:Number.isFinite(Date.parse(item.at||item.skippedAt))?new Date(item.at||item.skippedAt).toISOString():null,reason:redact(unansweredReason(item),[this.config?.apiKey]).slice(0,200),phase:item.phase||'unknown',messageCount:Array.isArray(item.incoming)?item.incoming.length:0,types,...preview,canResolve:true};});
+    const items=records.map(({contact,item,recordId})=>{const preview=unansweredPreview(item),types=[...new Set((item.incoming||[]).map(messageKind))];return{recordId,contactId:contact.id,contactName:contact.name||'许可会话',at:Number.isFinite(Date.parse(item.at||item.skippedAt))?new Date(item.at||item.skippedAt).toISOString():null,reason:redact((archivedUnsent(item) ? "超过 24 小时，已归档，不再自动补发。" : "") + unansweredReason(item),[this.config?.apiKey]).slice(0,200),phase:item.phase||'unknown',messageCount:Array.isArray(item.incoming)?item.incoming.length:0,types,...preview,canResolve:true};});
     return{protocol:'chat-unanswered-v1',checkedAt:new Date().toISOString(),count:items.length,snapshot:unansweredSnapshot(records),items};
   }
   markUnansweredHandled({recordIds,snapshot}={}) {
@@ -767,8 +781,10 @@ export class ChatService {
     if (!this.running || this.abort?.signal.aborted) return false;
     if (recipientId !== undefined) {
       this.incomingPriority.add(recipientId);
-      if (this.activeGeneration?.recipientId === recipientId && !this.activeGeneration.controller.signal.aborted) {
-        this.activeGeneration.controller.abort(Object.assign(new Error('收到同一会话的新消息，重新读取后一起回复。'), { code: 'CHAT_MODEL_NEW_INCOMING' }));
+      if (!this.burstUntil.has(recipientId)) this.burstUntil.set(recipientId, Date.now() + 160);
+      const generation = this.activeGenerations.get(recipientId);
+      if (generation && !generation.signal.aborted) {
+        generation.abort(Object.assign(new Error('收到同一会话的新消息，重新读取后一起回复。'), { code: 'CHAT_MODEL_NEW_INCOMING' }));
       }
     }
     return this.requestPoll();
@@ -777,7 +793,8 @@ export class ChatService {
     if (!this.running || this.abort?.signal.aborted || !this.runId) return false;
     this.pollRequested = true;
     // 新通知与定时检查合并；生成或发送中到达的消息只留下一个补扫请求。
-    if (this.busy || this.pollScheduled) return true;
+    if (this.busy) { this.wakePoll?.(); return true; }
+    if (this.pollScheduled) return true;
     const scheduled = { runId: this.runId };
     this.pollScheduled = scheduled;
     queueMicrotask(() => {
@@ -793,27 +810,46 @@ export class ChatService {
     this.stopPolling();
     this.browserWaitError = null;
     this.lastFullScanAt = 0;
+    this.coveredAt = 0;
+    this.lastHintProbeAt = Date.now();
     this.unreadProbeUnavailable = false;
-    const runId = this.runId, signal = this.abort.signal;
     this.timer = setInterval(() => this.requestPoll(), this.pollIntervalMs); this.timer.unref?.();
-    if (typeof this.browser.subscribeIncoming === 'function') {
-      try {
-        const subscription = this.browser.subscribeIncoming(event => {
-          if (this.runId !== runId || signal.aborted) return;
-          this.notifyIncoming(typeof event === 'string' ? event : event?.recipientId);
-        }, { recipientIds: this.policy.allowlist.map(contact => contact.id), signal });
-        this.notificationsTask = Promise.resolve(subscription).then(unsubscribe => {
-          if (typeof unsubscribe !== 'function') return;
-          if (this.running && this.runId === runId && !signal.aborted) this.incomingUnsubscribe = unsubscribe;
-          else return unsubscribe();
-        }).catch(() => { if (this.running && this.runId === runId) this.log('service.notifications_unavailable', { message: '消息通知暂不可用，继续使用定时检查。' }); });
-      } catch { this.log('service.notifications_unavailable', { message: '消息通知暂不可用，继续使用定时检查。' }); }
-    }
+    this.subscribeNotifications();
     if (immediate) this.requestPoll();
   }
+  subscribeNotifications() {
+    if (typeof this.browser.subscribeIncoming !== 'function' || !this.running || !this.timer || this.subscription) return;
+    const token = new AbortController(), runId = this.runId;
+    this.subscription = token;
+    this.notificationRetryAt = null;
+    const signal = AbortSignal.any([this.abort.signal, token.signal]);
+    const current = () => this.subscription === token && this.running && this.runId === runId && !signal.aborted;
+    this.notificationsTask = (async () => {
+      try {
+        const unsubscribe = await this.browser.subscribeIncoming(event => {
+          if (current()) this.notifyIncoming(typeof event === 'string' ? event : event?.recipientId);
+        }, {
+          recipientIds: this.policy.allowlist.map(contact => contact.id), signal,
+          assertOwner: () => current() && this.assertOwned().owned === true
+        });
+        if (typeof unsubscribe !== 'function') return;
+        if (current()) this.incomingUnsubscribe = unsubscribe;
+        else await unsubscribe();
+      } catch {
+        if (!current()) return;
+        this.subscription = null;
+        token.abort();
+        this.notificationRetryAt = Date.now() + 10_000;
+        this.log('service.notifications_unavailable', { message: '消息通知暂不可用，继续使用定时检查。' });
+      }
+    })();
+  }
   stopPolling() {
+    this.subscription?.abort();
+    this.subscription = null;
+    this.notificationRetryAt = null;
     clearInterval(this.timer); this.timer = null;
-    this.incomingPriority.clear();
+    this.incomingPriority.clear(); this.readRetries.clear(); this.burstUntil.clear();
     this.pollRequested = false; this.pollScheduled = null;
     const unsubscribe = this.incomingUnsubscribe; this.incomingUnsubscribe = null;
     if (typeof unsubscribe === 'function') {
@@ -950,11 +986,11 @@ export class ChatService {
     return this.state();
   }
 
-  autoRecords(mark) { return (mark.unanswered || []).filter(isOpenBacklogRecord); }
+  autoRecords(mark) { return (mark.unanswered || []).filter(automaticRecord); }
   qualifyNativeBacklog(contact, mark, snapshot, messages) {
     if (!mark || !hasStableConversationIdentity(contact) || !hasStableConversationIdentity(snapshot.contact) || !matchesAuthorizedContact(contact, snapshot.contact) || snapshot.conversation?.id !== contact.id) return;
     const stopRequest = load(this.stopFile, null);
-    for (const record of mark.unanswered || []) {
+    for (const record of this.autoRecords(mark)) {
       const evidence = qualifyNativeUnanswered(record, mark, messages, snapshot, contact, stopRequest);
       if (evidence) { record.recoveryEvidence = evidence; mark.autoBacklog = null; this.log('backlog.native_arrival_qualified', { recipientId: contact.id, count: 1 }); }
     }
@@ -1000,6 +1036,7 @@ export class ChatService {
   async processAutoBacklog(contact, mark, snapshot, messages, signal) {
     signal.throwIfAborted(); if (!this.running || !this.runId) return; this.assertOwned();
     const previous = mark.autoBacklog;
+    if (!this.autoRecords(mark).length) return;
     if (!this.autoDue(mark) && previous?.state !== 'waiting-evidence') return;
     const evidence = snapshot.dayEvidence ?? snapshot;
     const evidenceKey = () => createHash('sha256').update(JSON.stringify([
@@ -1025,9 +1062,10 @@ export class ChatService {
     const start = (mark.autoBacklogScanCursor || 0) % allRecords.length, records = [...allRecords.slice(start),...allRecords.slice(0,start)].slice(0,32);
     mark.autoBacklogScanCursor = (start + records.length) % allRecords.length;
     if (!hasStableConversationIdentity(contact) || !matchesAuthorizedContact(contact, snapshot.contact) || !hasStableConversationIdentity(snapshot.contact) || snapshot.conversation?.id !== contact.id || evidence.chronology !== 'oldest-first' || evidence.latestEndVerified !== true || !messages.length || messages.some(message => message.latestEndVerified !== true || message.sender === 'unknown')) { waitForEvidence('waiting-reliable-conversation'); return; }
-    let ready = [], unmappedUncertain = allRecords.some(record=>!records.includes(record)&&(record.legacyUncertain||record.recoveryEvidence?.beforeDispatch===false||['sending','delivery-uncertain'].includes(record.phase)||['reserved','uncertain'].includes(record.autoAttempt?.state))); const uncertainTargets = new Set(), uncertainSources = new Set();
+    let ready = [], unmappedUncertain = allRecords.some(record => !records.includes(record) && dispatchUncertain(record));
+    const uncertainTargets = new Set(), uncertainSources = new Set();
     for (const record of records) {
-      const isUncertain = record.legacyUncertain === true || record.recoveryEvidence?.beforeDispatch === false || ['sending', 'delivery-uncertain'].includes(record.phase) || ['reserved', 'uncertain'].includes(record.autoAttempt?.state);
+      const isUncertain = dispatchUncertain(record);
       const savedContact = record.recoveryEvidence?.contact;
       if (!matchesAuthorizedContact(savedContact, contact) || !matchesAuthorizedContact(contact, savedContact)) {if(isUncertain)unmappedUncertain=true;continue;}
       if (isUncertain) for (const item of record.recoveryEvidence.qualifiedIncoming || []) uncertainSources.add(item.message?.id + '\0' + item.fingerprint);
@@ -1160,6 +1198,17 @@ export class ChatService {
         return this.browser.sendMessage(contact.id, reply.text, args);
       });
     } catch (error) {
+      if (!entered && !backlog && !signal.aborted && ['CHAT_SNAPSHOT_CHANGED', 'CHAT_FOREGROUND', 'CHAT_PAGE_NOT_OPEN', 'BROWSER_NOT_RUNNING'].includes(error.code)) {
+        // 发送前回读失败时，保留原回复。重读通过后才允许进入发送流程。
+        mark.status = 'ready';
+        mark.pending = { ...mark.pending, phase: 'snapshot-wait', generatedText: reply.text, expectedWatermark,
+          usage: reply.usage, snapshotExpiresAt: mark.pending.snapshotExpiresAt ?? Date.now() + 5 * 60_000 };
+        mark.reason = '回复已生成，等待重新核对会话。';
+        if (['CHAT_PAGE_NOT_OPEN', 'BROWSER_NOT_RUNNING'].includes(error.code)) this.browserWaitError = error;
+        this.persist();
+        this.log('reply.waiting_for_snapshot', { recipientId: contact.id, stage: 'before-send', code: error.code });
+        return { confirmed: false, deliveryUncertain: false, waitingForSnapshot: true };
+      }
       if (!entered && error.beforeDelivery && error.code === 'OUTBOUND_BUSY') {
         mark.status = 'ready'; mark.pending = { ...mark.pending, phase: 'outbound-wait', generatedText: reply.text, ...(reply.stickerId?{stickerId:reply.stickerId}:{}), expectedContent, expectedWatermark, usage: reply.usage, at: new Date().toISOString() }; this.persist(); this.log('reply.waiting_for_sender', { recipientId: contact.id }); return {confirmed:false,deliveryUncertain:false,waiting:true};
       }
@@ -1174,7 +1223,10 @@ export class ChatService {
     }
     if (delivery?.confirmed !== true || typeof delivery.messageId !== 'string' || !delivery.messageId.trim()) {
       const notSent = delivery?.confirmed === false && delivery.deliveryUncertain === false;
-      mark.status = notSent ? 'paused' : 'delivery-uncertain'; mark.reason = notSent ? '发送前检查未通过，未点击发送；请核对会话与输入框状态。' : '未取得发送确认，需人工核对；不会自动重发。';
+      mark.status = notSent ? 'paused' : 'delivery-uncertain';
+      mark.reason = notSent
+        ? delivery.failureCode === 'CHAT_USER_DRAFT_PRESENT' ? '输入框留有草稿，已保留草稿并暂停发送。' : '发送前检查未通过，未点击发送。请核对会话与输入框状态。'
+        : '未取得发送确认，需人工核对；不会自动重发。';
       if (notSent) {mark.pending.phase = 'not-sent';if(mark.pending.recoveryEvidence)mark.pending.recoveryEvidence.beforeDispatch=true;}
       this.persist(); this.log(notSent ? 'reply.not_sent' : 'delivery.uncertain', { recipientId: contact.id, failureCode: delivery?.failureCode || null, failureStage: delivery?.failureStage || null }); return delivery;
     }
@@ -1182,205 +1234,283 @@ export class ChatService {
     mark.seen.push(delivery.messageId); delete mark.pending; this.persist();
     this.log('reply.sent', { recipientId: contact.id, text: imageDelivered ? '' : reply.text, ...(imageDelivered?{mediaType:'image'}:{}), messageId: delivery.messageId, usage: reply.usage, timing: { ...(Number.isFinite(modelMs) ? { modelMs } : {}), deliveryMs: Math.round(performance.now() - deliveryStarted) } }); return delivery;
   }
+  async pollPlan(signal) {
+    const contacts = this.policy.allowlist, now = Date.now();
+    const urgent = new Set(this.incomingPriority);
+    const due = new Set(contacts.filter(({id}) => this.autoDue(this.watermarks.contacts[id])).map(c => c.id));
+    for (const [id, retry] of this.readRetries) if (retry.at <= now) urgent.add(id);
+    const scanDue = now - this.lastFullScanAt >= this.fullScanIntervalMs;
+    // 监听正常且许可行齐全时仍每两秒核对变化，减少空闲时切换会话。
+    const recentlyCovered = this.coveredAt > 0 && now - this.coveredAt <= this.pollIntervalMs * 3;
+    let all = !this.lastFullScanAt || typeof this.browser.unreadCounts !== 'function'
+      || (scanDue && (!recentlyCovered || now - this.lastFullScanAt >= 3 * this.fullScanIntervalMs));
+    if (all) {
+      this.lastFullScanAt = now;
+      this.lastHintProbeAt = now;
+      this.unreadProbeUnavailable = false;
+    } else if (scanDue || !this.incomingPriority.size || now - (this.lastHintProbeAt ?? this.lastFullScanAt) >= 6000) {
+      let hints;
+      try {
+        this.lastHintProbeAt = now;
+        hints = await this.browser.unreadCounts(contacts.map(c => c.id), { signal });
+      } catch (error) {
+        signal.throwIfAborted();
+        if (['BROWSER_NOT_RUNNING','CHAT_PAGE_NOT_OPEN'].includes(error.code)) this.browserWaitError = error;
+      }
+      if (hints?.available === true && hints.counts && typeof hints.counts === 'object') {
+        this.unreadProbeUnavailable = false;
+        this.browserWaitError = null;
+        if (this.notificationRetryAt && Date.now() >= this.notificationRetryAt) this.subscribeNotifications();
+        for (const [id, count] of Object.entries(hints.counts)) if (Number(count) > 0) urgent.add(id);
+        if (hints.activeChanged) urgent.add(hints.activeChanged);
+        this.coveredAt = hints.observingAll === true ? now : 0;
+        if (scanDue && !this.coveredAt) { all = true; this.lastFullScanAt = now; }
+      } else if (!this.unreadProbeUnavailable) {
+        this.lastFullScanAt = now;
+        this.unreadProbeUnavailable = true;
+        all = true;
+      }
+    }
+    for (const id of this.incomingPriority) urgent.add(id);
+    return contacts.filter(c => all || urgent.has(c.id) || due.has(c.id))
+      .sort((a, b) => Number(urgent.has(b.id)) - Number(urgent.has(a.id)));
+  }
+  scheduleReadRetry(id, mark, transient) {
+    const phase = mark.pending?.phase;
+    const waiting = ['outbound-wait','snapshot-wait','direction-wait'].includes(phase)
+      || phase === 'superseded' && this.supersededQualifications.has(id);
+    const attempt = (this.readRetries.get(id)?.attempt ?? 0) + 1;
+    if (!this.running || mark.status !== 'ready' || !waiting && (!transient || attempt > 3)) {
+      this.readRetries.delete(id);
+      return;
+    }
+    const delay = attempt === 1 ? 0 : Math.min(16_000, 2_000 * 2 ** Math.min(3, attempt - 2));
+    this.readRetries.set(id, { attempt, at: Date.now() + delay });
+  }
   async poll() {
     if (!this.running) return;
-    if(!readFriendInteractionsEnabled(this.stateDir)){const maintenance=maintenanceActive(this.stateDir);this.stop({preservePending:maintenance,reason:maintenance?'settings-update':'master-off'});return;}
-    if (this.busy) { this.pollRequested = true; return; }
+    if (!readFriendInteractionsEnabled(this.stateDir)) {
+      const maintenance = maintenanceActive(this.stateDir);
+      this.stop({preservePending:maintenance, reason:maintenance?'settings-update':'master-off'});
+      return;
+    }
+    if (this.busy) { this.requestPoll(); return; }
     this.assertOwned();
-    this.pollRequested = false; this.busy = true; const signal = this.abort.signal;
+    this.busy = true;
+    const signal = this.abort.signal;
+    const pending = new Map(), active = new Map();
+    let failure, planNeeded = true;
     try {
-      const prioritized = [...this.policy.allowlist].sort((left, right) => Number(this.incomingPriority.has(right.id)) - Number(this.incomingPriority.has(left.id)));
-      const dueBacklog=new Set(prioritized.filter(contact=>this.autoDue(this.watermarks.contacts[contact.id])).map(contact=>contact.id));
-      let toRead = new Set(prioritized.map(contact => contact.id));
-      if (typeof this.browser.unreadCounts === 'function') {
-        const now = Date.now(), fullScan = !this.lastFullScanAt || now - this.lastFullScanAt >= this.fullScanIntervalMs;
-        if (fullScan) { this.lastFullScanAt = now; this.unreadProbeUnavailable = false; }
-        else if (this.unreadProbeUnavailable) {
-          toRead = new Set([...this.incomingPriority, ...dueBacklog]);
-          if (!toRead.size) return;
-        }
-        else {
-          try {
-            const hints = await this.browser.unreadCounts(prioritized.map(contact => contact.id), { signal });
-            if (hints.available === true && hints.counts && typeof hints.counts === 'object') {
-              this.unreadProbeUnavailable = false;
-              this.browserWaitError = null;
-              const unread = new Set(Object.entries(hints.counts).filter(([, count]) => Number(count) > 0).map(([id]) => id));
-              toRead = new Set([...this.incomingPriority, ...unread, ...dueBacklog]);
-              if (!toRead.size) return;
-            } else { this.lastFullScanAt = now; this.unreadProbeUnavailable = true; }
-          } catch (error) {
-            this.lastFullScanAt = now;
-            this.unreadProbeUnavailable = true;
-            if (error.code === 'BROWSER_NOT_RUNNING' || error.code === 'CHAT_PAGE_NOT_OPEN') this.browserWaitError = error;
+      while (this.running && !signal.aborted) {
+        if (failure) throw failure;
+        if (planNeeded || this.pollRequested) {
+          planNeeded = false;
+          const until = Math.max(0, ...[...this.incomingPriority].filter(id => !active.has(id)).map(id => this.burstUntil.get(id) ?? 0));
+          if (until > Date.now()) {
+            await waitForBurst(until - Date.now(), undefined, {signal}).catch(error => { if (!signal.aborted) throw error; });
+            if (signal.aborted) break;
+          }
+          this.pollRequested = false;
+          for (const contact of await this.pollPlan(signal)) {
+            if (!active.has(contact.id)) pending.set(contact.id, contact);
           }
         }
+        // 同一会话始终串行。浏览器操作和发送分别沿用原有的页面队列与发送锁。
+        while (pending.size && active.size < 3 && !signal.aborted) {
+          const id = [...pending.keys()].find(key => this.incomingPriority.has(key)) ?? pending.keys().next().value;
+          const contact = pending.get(id);
+          pending.delete(id);
+          const task = this.pollContact(contact, signal).catch(error => { failure ??= error; }).finally(() => {
+            active.delete(id);
+            if (this.incomingPriority.has(id)) this.pollRequested = true;
+            this.wakePoll?.();
+          });
+          active.set(id, task);
+        }
+        if (!active.size || failure) break;
+        if (!this.pollRequested) await new Promise(resolve => { this.wakePoll = resolve; });
+        this.wakePoll = null;
       }
-      for (let contact of prioritized) {
-        if (!toRead.has(contact.id)) continue;
-        this.incomingPriority.delete(contact.id);
-        signal.throwIfAborted(); this.assertOwned(); const mark = this.watermarks.contacts[contact.id];
-        if(!mark)continue;
-        if(['inflight','delivery-uncertain'].includes(mark.status)&&mark.pending){archivePending(mark,mark.pending,'发送不明保留原审计，自动读回，不重复发送。');delete mark.pending;mark.status='ready';this.persist();}
-        if(mark.status==='paused'){
-          if(mark.identityReviewRequired&&Date.now()<(Date.parse(mark.autoBacklog?.nextRetryAt)||0))continue;
-          if(mark.pending?.phase==='sending'||mark.pending?.recoveryEvidence?.beforeDispatch===false)continue;
-          if(mark.pending&&!mark.identityReviewRequired){archivePending(mark,mark.pending,'先前未完成的待答进入自动整理，继续接收可靠新消息。');delete mark.pending;}
-          mark.status='ready';mark.reason='';this.persist();
-        }
-        if(mark.status!=='ready')continue;
-        try {
-          const snapshot = await this.browser.readConversation(contact.id, { allowed: true, signal, weak: ['manual', 'existing-conversation', 'existing-group'].includes(contact.authorizationKind), backgroundOnly: true }); signal.throwIfAborted();
-          this.browserWaitError = null;
-          const messages = messagesOf(snapshot);
-          const verified = verifiedAuthorizedContact(contact, snapshot.contact);
-          assertConversationSnapshot(verified, snapshot);
-          contact = this.refreshAuthorizedContact(contact, verified);
-          if (mark.baselinePending) {
-            this.watermarks.contacts[contact.id] = this.conversationBaseline(contact, mark, snapshot, messages);
-            this.persist();
-            continue;
-          }
-          delete mark.identityReviewRequired;delete mark.accountActionRequired;
-          this.rememberReplyQualifications(contact, messages);let restored=[],restoreEvidence;
-          this.qualifyNativeBacklog(contact, mark, snapshot, messages);
-          if(mark.recoveryQueue){restoreEvidence=mark.recoveryQueue.recoveryEvidence;restored=recoverableIncoming(mark.recoveryQueue,contact,messages,load(this.stopFile,null))||[];if(!restored.length)archivePending(mark,mark.recoveryQueue,'维护恢复前消息、会话或停止许可已经变化，未补发旧待答。');delete mark.recoveryQueue;this.persist();}
-          if (hasStableConversationIdentity(contact) && mark.pending && mark.pending.phase !== 'handled-by-user' && (!matchesAuthorizedContact(mark.pending.recoveryEvidence?.contact, contact) || !matchesAuthorizedContact(contact, mark.pending.recoveryEvidence?.contact))) {
-            archivePending(mark, mark.pending, '待答记录的旧身份凭据无法与当前稳定身份双向核对，仅留人工待答。'); delete mark.pending; this.persist();
-          }
-          if (mark.pending?.phase === 'direction-wait') {
-            if (!compareMessageWatermark(messageWatermark(messages, snapshot), messages, snapshot).matches) { mark.lastCheckedAt = new Date().toISOString(); this.persist(); continue; }
-            mark.pending.phase = 'superseded';
-          }
-          if (mark.pending?.phase === 'snapshot-wait') {
-            if (Date.now() > mark.pending.snapshotExpiresAt) {
-              archivePending(mark, mark.pending, '快照核对等待已过期，保留原记录，不发送过期回复。'); delete mark.pending; this.persist(); continue;
-            }
-            const compared = compareMessageWatermark(mark.pending.expectedWatermark, messages, snapshot);
-            if (compared.matches) { await this.deliverReply(contact, mark, { text: mark.pending.generatedText, usage: mark.pending.usage, stickerId: mark.pending.stickerId }, messages, signal, snapshot); continue; }
-            if (compared.diagnostic.unknownDirectionCount) { mark.lastCheckedAt = new Date().toISOString(); this.persist(); continue; }
-            this.queueSuperseded(contact, mark, mark.pending.incoming || [], messages); this.persist();
-          }
-          if (mark.pending?.phase === 'outbound-wait') {
-            const latest = messagesOf(snapshot);
-            if (compareMessageWatermark(mark.pending.expectedWatermark ?? { content: mark.pending.expectedContent, chronology: 'unknown', latestEndVerified: false }, latest, snapshot).matches) {
-              await this.deliverReply(contact, mark, { text: mark.pending.generatedText, usage: mark.pending.usage, stickerId: mark.pending.stickerId }, latest, signal, snapshot); continue;
-            }
-            this.queueSuperseded(contact, mark, mark.pending?.incoming || [], messages); this.persist();
-          }
-          const seen = new Set(mark.seen);
-          const retry = this.takeSuperseded(contact, messages), retried = retry.incoming; delete mark.retry;
-          const qualified = this.qualifiedEvidence(contact, messages), qualifiedIds = new Set([...qualified.map(item => item.message.id), ...retry.qualifiedIncoming.map(item => item.message.id)]);
-          restoreEvidence = { ...restoreEvidence, qualifiedIncoming: [...(restoreEvidence?.qualifiedIncoming || []), ...qualified, ...retry.qualifiedIncoming] };
-          const discovered = messages.filter((item) => !seen.has(item.id));
-          const oldHistory = discovered.filter((item) => ['baseline', 'known-old-window', 'old-history'].includes(item.arrivalClassification) && !qualifiedIds.has(item.id));
-          const restoredIds=new Set(restored.map(item=>item.id));const fresh=[...new Map([...restored,...retried,...discovered.filter(item=>!oldHistory.includes(item)&&!restoredIds.has(item.id))].map(item=>[item.id,item])).values()];
-          if (fresh.some((item) => item.sender === 'unknown')) { mark.pending = { phase: 'unclassified', incoming: fresh.map((item) => ({ id: item.id, sender: item.sender, text: item.text || '' })), at: new Date().toISOString() }; throw new Error('新消息方向未确认，联系人已暂停，消息未计入已处理水位。'); }
-          mark.seen = [...seen, ...discovered.map((item) => item.id)].slice(-2000); mark.lastCheckedAt = new Date().toISOString(); this.persist();
-          if (oldHistory.length) this.log('message.old_history_skipped', { recipientId: contact.id, messageIds: oldHistory.map((item) => item.id), message: '已知旧窗口或加载的历史行只更新水位，不回复。' });
-          if (!fresh.length) {await this.processAutoBacklog(contact,mark,snapshot,messages,signal);continue;}
-          const supported=isReplyableMessage;
-          const unsupported = fresh.filter((item) => item.sender === 'incoming' && !supported(item));
-          if (unsupported.length) this.log('message.unsupported', { recipientId: contact.id, messageIds: unsupported.map((item) => item.id), message: '没有可靠消息采集证据的附件、撤回或未知消息已跳过。' });
-          const needsManual=unsupported.filter(item=>item.nonReplyableNotice!==true&&!['recalled','withdrawn','system','system-notice'].includes(item.kind)&&!['recalled','withdrawn','system','system-notice'].includes(item.type)&&(contact.isGroup!==true||groupMessageAddressesFish(item,this.policy.groupMentionNames)));
-          if(needsManual.length){archivePending(mark,{phase:'unsupported-media',incoming:needsManual.map(item=>({id:item.id,kind:item.kind||null,type:item.type||null,mediaType:item.media?.type||null,unsupported:true}))},'新消息包含尚未可靠采集的附件，未编造内容或假装已理解，请人工查看。');this.persist();}
-          mark.context = [...mark.context, ...fresh.filter((item) => ['incoming', 'outgoing'].includes(item.sender) && !unsupported.includes(item) && supported(item) && !mark.context.some(previous => previous.id === item.id))].slice(-12); this.persist();
-          const addressed = fresh.filter((item) => item.sender === 'incoming' && !unsupported.includes(item) && (contact.isGroup !== true || groupMessageAddressesFish(item, this.policy.groupMentionNames)));
-          if (this.groupVideos && contact.isGroup === true) { try { const added=this.groupVideos.enqueue(contact,fresh.filter(item=>!unsupported.includes(item)));if(added)this.log('group_video.queued',{recipientId:contact.id,count:added}); } catch { this.log('group_video.queue_unavailable',{recipientId:contact.id,code:'GROUP_VIDEO_JOURNAL_UNAVAILABLE'}); } }
-          if (!addressed.length) { if (fresh.some((item) => item.sender === 'outgoing') && mark.pending?.phase === 'superseded') { mark.pending.phase = 'handled-by-user'; this.persist(); this.log('reply.handled_by_user', { recipientId: contact.id }); } await this.processAutoBacklog(contact,mark,snapshot,messages,signal);continue; }
-          this.groupVideos?.interrupt();
-          const canReply = item => item.eligibleForReply === true || restoredIds.has(item.id) || qualifiedIds.has(item.id);
-          const incoming = addressed.filter(canReply);
-          if (incoming.length !== addressed.length) {
-            const unqualified = { phase: 'unqualified', at: new Date().toISOString(), incoming: addressed.filter(item => !canReply(item))
-              .map(item => ({ id: item.id, text: item.text, fingerprint: messageFingerprint(item) })) };
-            const arrival = qualifyNativeUnanswered(unqualified, mark, messages, snapshot, contact, load(this.stopFile, null));
-            if (arrival) { unqualified.recoveryEvidence = arrival; mark.autoBacklog = null; }
-            if (!incoming.length) {
-              mark.pending = unqualified;
-              throw new Error('新消息尚未取得可靠的新到达资格，联系人已暂停。');
-            }
-            archivePending(mark, unqualified, '本轮有来信尚未取得可靠的新到达资格。');
-            this.persist();
-          }
-          const lastIncoming = messages.findLastIndex((item) => incoming.some((freshItem) => freshItem.id === item.id));
-          if (messages.slice(lastIncoming + 1).some((item) => item.sender === 'outgoing')) { this.log('message.handled_by_user', { recipientId: contact.id, messageIds: incoming.map((item) => item.id) }); mark.pending = { phase: 'handled-by-user', incoming: incoming.map((item) => ({ id: item.id, text: item.text })), at: new Date().toISOString() }; this.persist(); continue; }
-          const date = dayKey();
-          const evidence=recoveryEvidence(contact,incoming,messages,restoreEvidence,load(this.stopFile,null));const pendingIncoming=structuredClone(incoming);
-          if (!compareMessageWatermark(messageWatermark(messages, snapshot), messages, snapshot).matches) {
-            mark.pending = { phase: 'model', incoming: pendingIncoming, recoveryEvidence: evidence, at: new Date().toISOString() };
-            this.queueSuperseded(contact, mark, incoming, messages); mark.pending.phase = 'direction-wait';
-            mark.reason = '会话含尚未核实的消息方向，等待重新读取后再生成。'; this.persist();
-            this.log('reply.waiting_for_snapshot', { recipientId: contact.id, stage: 'before-model' }); continue;
-          }
-          const generationKey = createHash('sha256').update(JSON.stringify(incoming.map(item => [item.id, messageFingerprint(item)]))).digest('hex');
-          const generation = mark.replyGeneration?.key === generationKey ? mark.replyGeneration : { key: generationKey, attempts: 0 };
-          if (generation.attempts >= 3) { mark.reason = '同一批待答已连续生成三次，等待新消息或可靠回读，不再重复请求模型。'; this.persist(); this.log('reply.generation_deferred', { recipientId: contact.id }); continue; }
-          mark.replyGeneration = generation;
-          const { replyContext, mediaMessages, replyToIds } = this.replyBatch(contact, incoming, mark.context, messages, fresh);
-          if(mediaMessages.length) {mark.pending={phase:'observing',incoming:pendingIncoming,recoveryEvidence:evidence,at:new Date().toISOString()};this.persist();}
-          const mediaObservations = await this.collectReplyMedia(contact, mediaMessages, signal);
-          generation.attempts++; this.watermarks.days[date] = (this.watermarks.days[date] ?? 0) + 1;
-          mark.pending = { phase: 'model', incoming:pendingIncoming,recoveryEvidence:evidence, at: new Date().toISOString() }; this.persist();
-          this.log('message.received', { recipientId: contact.id, messages: incoming.map((item) => ({ id: item.id, text: item.text })) });
-          const outputCatalog = this.outputAssets?.catalog() ?? [];
-          const modelStarted = performance.now();
-          const interrupt = new AbortController(), generationSignal = AbortSignal.any([signal, interrupt.signal]);
-          // 同一批原文最多因通知中断一次。新快照仍要核对来源和消息顺序。
-          if (generation.attempts === 1 && evidence) this.activeGeneration = { recipientId: contact.id, controller: interrupt };
-          let reply;
-          try {
-            reply = await this.agent.reply({ messages: replyContext, replyToIds, mediaObservations, outputCatalog, conversation: { displayName: contact.name, isGroup: contact.isGroup }, memoryScopeToken: bindMemoryContact(contact), signal: generationSignal });
-            generationSignal.throwIfAborted();
-          } catch (error) {
-            const interrupted = interrupt.signal.aborted;
-            if (signal.aborted || !interrupted && !['CHAT_MODEL_TIMEOUT', 'CHAT_MODEL_TEMPORARY'].includes(error.code) || generation.attempts !== 1 || !evidence) throw error;
-            const retryCode = interrupted ? interrupt.signal.reason.code : error.code;
-            const reason = interrupted ? interrupt.signal.reason.message : '模型暂未响应，重新核对收到的消息后再试。';
-            this.queueSuperseded(contact, mark, incoming, messages, reason);
-            this.persist();
-            this.log('reply.model_retry', { recipientId: contact.id, code: retryCode, modelMs: Math.round(performance.now() - modelStarted) });
-            this.incomingPriority.add(contact.id);
-            this.requestPoll();
-            continue;
-          } finally { this.activeGeneration = null; }
-          if (reply.visualsUnavailable) this.log('message.visual_model_unavailable', { recipientId: contact.id });
-          if(!reply.visualsUnavailable&&this.groupVideos&&contact.isGroup===true)for(const item of mediaMessages){const observed=mediaObservations.find(value=>value.messageId===item.id);if(observed)try{this.groupVideos.adoptReplyObservation(contact,item,observed,reply.text);}catch{this.log('group_video.note_unavailable',{recipientId:contact.id,code:'GROUP_VIDEO_JOURNAL_UNAVAILABLE'});}}
-          mark.pending.generatedText = reply.text;
-          mark.pending.modelMs = Math.round(performance.now() - modelStarted);
-          if(reply.stickerId)mark.pending.stickerId=reply.stickerId;
-          this.persist();
-          await this.deliverReply(contact, mark, reply, messages, signal, snapshot);
-        } catch (error) {
-          if (error.code === 'CHAT_SNAPSHOT_CHANGED' && !mark.pending && mark.status !== 'inflight') {
-            mark.status = 'ready'; mark.reason = '消息列表正在更新，等待下一次可靠快照。'; this.persist();
-            this.log('message.snapshot_changed', { recipientId: contact.id, message: mark.reason });
-            continue;
-          }
-          if (error.code === 'CHAT_PAGE_NOT_OPEN') {
-            this.browserWaitError = error;
-            mark.status = 'ready'; mark.reason = '消息页未打开；打开抖音消息页后继续检查。'; this.persist();
-            this.log('message.page_closed', { recipientId: contact.id, message: '消息页未打开，未切换页面，等待本人打开消息页。' });
-            continue;
-          }
-          if (error.code === 'CHAT_FOREGROUND') {
-            mark.status = 'ready'; mark.reason = '专用浏览器在前台；切到后台或最小化后继续检查。'; this.persist();
-            this.log('message.foreground', { recipientId: contact.id, message: '专用浏览器在前台，未切换私信页。' });
-            continue;
-          }
-          if (error.code === 'BROWSER_NOT_RUNNING') {
-            this.browserWaitError = error;
-            mark.status = 'ready'; mark.reason = '专用浏览器未运行；打开抖音后继续检查。'; this.persist();
-            this.log('message.browser_closed', { recipientId: contact.id, message: '专用浏览器未运行，未自动打开。' });
-            continue;
-          }
-          if (mark.status === 'inflight') { mark.status = 'delivery-uncertain'; mark.reason = '发送被中断，需要人工核对。'; }
-          else if(signal.aborted||error.code==='CHAT_MAINTENANCE_REVOKED'){mark.status='ready';mark.reason='';if(mark.pending){mark.pending.phase='stopped-before-send';mark.pending.restartAllowed=(this.stopContext?.preservePending===true||error.code==='CHAT_MAINTENANCE_REVOKED')&&mark.pending.recoveryEvidence?.beforeDispatch===true;if(mark.pending.restartAllowed)allowMaintenanceRecovery(mark.pending);mark.reason=mark.pending.restartAllowed?'维护前未开始发送，待核对消息恢复。':'停止前的未答消息已保留，默认不补发。';}}
-          else { mark.status='paused';mark.reason=redact(error.message,[this.config?.apiKey]);mark.accountActionRequired=error.needsUserAction===true; if(error.code==='CHAT_CONVERSATION_IDENTITY_MISMATCH')mark.identityReviewRequired=true;this.backlogPause(mark,'waiting-contact-recheck'); }
-          this.persist(); if (!signal.aborted) this.log('contact.paused', { recipientId: contact.id, message: mark.reason });
-        }
+      if (failure) throw failure;
+    } finally {
+      this.wakePoll = null;
+      await Promise.allSettled(active.values());
+      this.busy = false;
+      if (!this.running) this.release();
+      else {
+        if (this.pollRequested) this.requestPoll();
+        this.startGroupVideos();
       }
-    } finally { this.busy = false; if (!this.running) this.release(); else { if (this.pollRequested) this.requestPoll();this.startGroupVideos(); } }
+    }
+  }
+  async pollContact(contact, signal) {
+    this.burstUntil.delete(contact.id);
+    let transient = false;
+    this.incomingPriority.delete(contact.id);
+    signal.throwIfAborted(); this.assertOwned(); const mark = this.watermarks.contacts[contact.id];
+    if(!mark)return;
+    if(['inflight','delivery-uncertain'].includes(mark.status)&&mark.pending){archivePending(mark,mark.pending,'发送不明保留原审计，自动读回，不重复发送。');delete mark.pending;mark.status='ready';this.persist();}
+    if(mark.status==='paused'){
+      if(mark.identityReviewRequired&&Date.now()<(Date.parse(mark.autoBacklog?.nextRetryAt)||0))return;
+      if(mark.pending?.phase==='sending'||mark.pending?.recoveryEvidence?.beforeDispatch===false)return;
+      if(mark.pending&&!mark.identityReviewRequired){archivePending(mark,mark.pending,'先前未完成的待答进入自动整理，继续接收可靠新消息。');delete mark.pending;}
+      mark.status='ready';mark.reason='';this.persist();
+    }
+    if(mark.status!=='ready')return;
+    try {
+      const snapshot = await this.browser.readConversation(contact.id, { allowed: true, signal, weak: ['manual', 'existing-conversation', 'existing-group'].includes(contact.authorizationKind), backgroundOnly: true }); signal.throwIfAborted();
+      this.browserWaitError = null;
+      const messages = messagesOf(snapshot);
+      const verified = verifiedAuthorizedContact(contact, snapshot.contact);
+      assertConversationSnapshot(verified, snapshot);
+      contact = this.refreshAuthorizedContact(contact, verified);
+      if (mark.baselinePending) {
+        this.watermarks.contacts[contact.id] = this.conversationBaseline(contact, mark, snapshot, messages);
+        this.persist();
+        return;
+      }
+      delete mark.identityReviewRequired;delete mark.accountActionRequired;
+      this.rememberReplyQualifications(contact, messages);let restored=[],restoreEvidence;
+      this.qualifyNativeBacklog(contact, mark, snapshot, messages);
+      if(mark.recoveryQueue){restoreEvidence=mark.recoveryQueue.recoveryEvidence;restored=recoverableIncoming(mark.recoveryQueue,contact,messages,load(this.stopFile,null))||[];if(!restored.length)archivePending(mark,mark.recoveryQueue,'维护恢复前消息、会话或停止许可已经变化，未补发旧待答。');delete mark.recoveryQueue;this.persist();}
+      if (hasStableConversationIdentity(contact) && mark.pending && mark.pending.phase !== 'handled-by-user' && (!matchesAuthorizedContact(mark.pending.recoveryEvidence?.contact, contact) || !matchesAuthorizedContact(contact, mark.pending.recoveryEvidence?.contact))) {
+        archivePending(mark, mark.pending, '待答记录的旧身份凭据无法与当前稳定身份双向核对，仅留人工待答。'); delete mark.pending; this.persist();
+      }
+      if (mark.pending?.phase === 'direction-wait') {
+        if (!compareMessageWatermark(messageWatermark(messages, snapshot), messages, snapshot).matches) { mark.lastCheckedAt = new Date().toISOString(); this.persist(); return; }
+        mark.pending.phase = 'superseded';
+      }
+      if (mark.pending?.phase === 'snapshot-wait') {
+        if (Date.now() > mark.pending.snapshotExpiresAt) {
+          archivePending(mark, mark.pending, '快照核对等待已过期，保留原记录，不发送过期回复。'); delete mark.pending; this.persist(); return;
+        }
+        const compared = compareMessageWatermark(mark.pending.expectedWatermark, messages, snapshot);
+        if (compared.matches) { await this.deliverReply(contact, mark, { text: mark.pending.generatedText, usage: mark.pending.usage, stickerId: mark.pending.stickerId }, messages, signal, snapshot); return; }
+        if (compared.diagnostic.unknownDirectionCount) { mark.lastCheckedAt = new Date().toISOString(); this.persist(); return; }
+        this.queueSuperseded(contact, mark, mark.pending.incoming || [], messages); this.persist();
+      }
+      if (mark.pending?.phase === 'outbound-wait') {
+        const latest = messagesOf(snapshot);
+        if (compareMessageWatermark(mark.pending.expectedWatermark ?? { content: mark.pending.expectedContent, chronology: 'unknown', latestEndVerified: false }, latest, snapshot).matches) {
+          await this.deliverReply(contact, mark, { text: mark.pending.generatedText, usage: mark.pending.usage, stickerId: mark.pending.stickerId }, latest, signal, snapshot); return;
+        }
+        this.queueSuperseded(contact, mark, mark.pending?.incoming || [], messages); this.persist();
+      }
+      const seen = new Set(mark.seen);
+      const retry = this.takeSuperseded(contact, messages), retried = retry.incoming; delete mark.retry;
+      const qualified = this.qualifiedEvidence(contact, messages), qualifiedIds = new Set([...qualified.map(item => item.message.id), ...retry.qualifiedIncoming.map(item => item.message.id)]);
+      restoreEvidence = { ...restoreEvidence, qualifiedIncoming: [...(restoreEvidence?.qualifiedIncoming || []), ...qualified, ...retry.qualifiedIncoming] };
+      const discovered = messages.filter((item) => !seen.has(item.id));
+      const oldHistory = discovered.filter((item) => ['baseline', 'known-old-window', 'old-history'].includes(item.arrivalClassification) && !qualifiedIds.has(item.id));
+      const restoredIds=new Set(restored.map(item=>item.id));const fresh=[...new Map([...restored,...retried,...discovered.filter(item=>!oldHistory.includes(item)&&!restoredIds.has(item.id))].map(item=>[item.id,item])).values()];
+      if (fresh.some((item) => item.sender === 'unknown')) { mark.pending = { phase: 'unclassified', incoming: fresh.map((item) => ({ id: item.id, sender: item.sender, text: item.text || '' })), at: new Date().toISOString() }; throw new Error('新消息方向未确认，联系人已暂停，消息未计入已处理水位。'); }
+      mark.seen = [...seen, ...discovered.map((item) => item.id)].slice(-2000); mark.lastCheckedAt = new Date().toISOString(); this.persist();
+      if (oldHistory.length) this.log('message.old_history_skipped', { recipientId: contact.id, messageIds: oldHistory.map((item) => item.id), message: '已知旧窗口或加载的历史行只更新水位，不回复。' });
+      if (!fresh.length) {await this.processAutoBacklog(contact,mark,snapshot,messages,signal);return;}
+      const supported=isReplyableMessage;
+      const unsupported = fresh.filter((item) => item.sender === 'incoming' && !supported(item));
+      if (unsupported.length) this.log('message.unsupported', { recipientId: contact.id, messageIds: unsupported.map((item) => item.id), message: '没有可靠消息采集证据的附件、撤回或未知消息已跳过。' });
+      const needsManual=unsupported.filter(item=>item.nonReplyableNotice!==true&&!['recalled','withdrawn','system','system-notice'].includes(item.kind)&&!['recalled','withdrawn','system','system-notice'].includes(item.type)&&(contact.isGroup!==true||groupMessageAddressesFish(item,this.policy.groupMentionNames)));
+      if(needsManual.length){archivePending(mark,{phase:'unsupported-media',incoming:needsManual.map(item=>({id:item.id,kind:item.kind||null,type:item.type||null,mediaType:item.media?.type||null,unsupported:true}))},'新消息包含尚未可靠采集的附件，未编造内容或假装已理解，请人工查看。');this.persist();}
+      mark.context = [...mark.context, ...fresh.filter((item) => ['incoming', 'outgoing'].includes(item.sender) && !unsupported.includes(item) && supported(item) && !mark.context.some(previous => previous.id === item.id))].slice(-12); this.persist();
+      const addressed = fresh.filter((item) => item.sender === 'incoming' && !unsupported.includes(item) && (contact.isGroup !== true || groupMessageAddressesFish(item, this.policy.groupMentionNames)));
+      if (this.groupVideos && contact.isGroup === true) { try { const added=this.groupVideos.enqueue(contact,fresh.filter(item=>!unsupported.includes(item)));if(added)this.log('group_video.queued',{recipientId:contact.id,count:added}); } catch { this.log('group_video.queue_unavailable',{recipientId:contact.id,code:'GROUP_VIDEO_JOURNAL_UNAVAILABLE'}); } }
+      if (!addressed.length) { if (fresh.some((item) => item.sender === 'outgoing') && mark.pending?.phase === 'superseded') { mark.pending.phase = 'handled-by-user'; this.persist(); this.log('reply.handled_by_user', { recipientId: contact.id }); } await this.processAutoBacklog(contact,mark,snapshot,messages,signal);return; }
+      this.groupVideos?.interrupt();
+      const canReply = item => item.eligibleForReply === true || restoredIds.has(item.id) || qualifiedIds.has(item.id);
+      const incoming = addressed.filter(canReply);
+      if (incoming.length !== addressed.length) {
+        const unqualified = { phase: 'unqualified', at: new Date().toISOString(), incoming: addressed.filter(item => !canReply(item))
+          .map(item => ({ id: item.id, text: item.text, fingerprint: messageFingerprint(item) })) };
+        const arrival = qualifyNativeUnanswered(unqualified, mark, messages, snapshot, contact, load(this.stopFile, null));
+        if (arrival) { unqualified.recoveryEvidence = arrival; mark.autoBacklog = null; }
+        if (!incoming.length) {
+          mark.pending = unqualified;
+          throw new Error('新消息尚未取得可靠的新到达资格，联系人已暂停。');
+        }
+        archivePending(mark, unqualified, '本轮有来信尚未取得可靠的新到达资格。');
+        this.persist();
+      }
+      const lastIncoming = messages.findLastIndex((item) => incoming.some((freshItem) => freshItem.id === item.id));
+      if (messages.slice(lastIncoming + 1).some((item) => item.sender === 'outgoing')) { this.log('message.handled_by_user', { recipientId: contact.id, messageIds: incoming.map((item) => item.id) }); mark.pending = { phase: 'handled-by-user', incoming: incoming.map((item) => ({ id: item.id, text: item.text })), at: new Date().toISOString() }; this.persist(); return; }
+      const date = dayKey();
+      const evidence=recoveryEvidence(contact,incoming,messages,restoreEvidence,load(this.stopFile,null));const pendingIncoming=structuredClone(incoming);
+      if (!compareMessageWatermark(messageWatermark(messages, snapshot), messages, snapshot).matches) {
+        mark.pending = { phase: 'model', incoming: pendingIncoming, recoveryEvidence: evidence, at: new Date().toISOString() };
+        this.queueSuperseded(contact, mark, incoming, messages); mark.pending.phase = 'direction-wait';
+        mark.reason = '会话含尚未核实的消息方向，等待重新读取后再生成。'; this.persist();
+        this.log('reply.waiting_for_snapshot', { recipientId: contact.id, stage: 'before-model' }); return;
+      }
+      const generationKey = createHash('sha256').update(JSON.stringify(incoming.map(item => [item.id, messageFingerprint(item)]))).digest('hex');
+      const generation = mark.replyGeneration?.key === generationKey ? mark.replyGeneration : { key: generationKey, attempts: 0 };
+      if (generation.attempts >= 3) { mark.reason = '同一批待答已连续生成三次，等待新消息或可靠回读，不再重复请求模型。'; this.persist(); this.log('reply.generation_deferred', { recipientId: contact.id }); return; }
+      mark.replyGeneration = generation;
+      const { replyContext, mediaMessages, replyToIds } = this.replyBatch(contact, incoming, mark.context, messages, fresh);
+      if(mediaMessages.length) {mark.pending={phase:'observing',incoming:pendingIncoming,recoveryEvidence:evidence,at:new Date().toISOString()};this.persist();}
+      const mediaObservations = await this.collectReplyMedia(contact, mediaMessages, signal);
+      generation.attempts++; this.watermarks.days[date] = (this.watermarks.days[date] ?? 0) + 1;
+      mark.pending = { phase: 'model', incoming:pendingIncoming,recoveryEvidence:evidence, at: new Date().toISOString() }; this.persist();
+      this.log('message.received', { recipientId: contact.id, messages: incoming.map((item) => ({ id: item.id, text: item.text })) });
+      const outputCatalog = this.outputAssets?.catalog() ?? [];
+      const modelStarted = performance.now();
+      const interrupt = new AbortController(), generationSignal = AbortSignal.any([signal, interrupt.signal]);
+      // 同一批原文最多因通知中断一次。新快照仍要核对来源和消息顺序。
+      if (generation.attempts === 1 && evidence) this.activeGenerations.set(contact.id, interrupt);
+      let reply;
+      try {
+        reply = await this.agent.reply({ messages: replyContext, replyToIds, mediaObservations, outputCatalog, conversation: { displayName: contact.name, isGroup: contact.isGroup }, memoryScopeToken: bindMemoryContact(contact), signal: generationSignal });
+        generationSignal.throwIfAborted();
+      } catch (error) {
+        const interrupted = interrupt.signal.aborted;
+        if (signal.aborted || !interrupted && !['CHAT_MODEL_TIMEOUT', 'CHAT_MODEL_TEMPORARY'].includes(error.code) || generation.attempts !== 1 || !evidence) throw error;
+        const retryCode = interrupted ? interrupt.signal.reason.code : error.code;
+        const reason = interrupted ? interrupt.signal.reason.message : '模型暂未响应，重新核对收到的消息后再试。';
+        this.queueSuperseded(contact, mark, incoming, messages, reason);
+        this.persist();
+        this.log('reply.model_retry', { recipientId: contact.id, code: retryCode, modelMs: Math.round(performance.now() - modelStarted) });
+        this.incomingPriority.add(contact.id);
+        this.requestPoll();
+        return;
+      } finally { this.activeGenerations.delete(contact.id); }
+      if (reply.visualsUnavailable) this.log('message.visual_model_unavailable', { recipientId: contact.id });
+      if(!reply.visualsUnavailable&&this.groupVideos&&contact.isGroup===true)for(const item of mediaMessages){const observed=mediaObservations.find(value=>value.messageId===item.id);if(observed)try{this.groupVideos.adoptReplyObservation(contact,item,observed,reply.text);}catch{this.log('group_video.note_unavailable',{recipientId:contact.id,code:'GROUP_VIDEO_JOURNAL_UNAVAILABLE'});}}
+      mark.pending.generatedText = reply.text;
+      mark.pending.modelMs = Math.round(performance.now() - modelStarted);
+      if(reply.stickerId)mark.pending.stickerId=reply.stickerId;
+      this.persist();
+      await this.deliverReply(contact, mark, reply, messages, signal, snapshot);
+    } catch (error) {
+      if (error.code === 'CHAT_SNAPSHOT_CHANGED' && mark.status === 'ready') {
+        transient = true;
+        mark.status = 'ready'; mark.reason = '消息列表正在更新，等待下一次可靠快照。'; this.persist();
+        this.log('message.snapshot_changed', { recipientId: contact.id, message: mark.reason });
+        return;
+      }
+      if (['CHAT_PAGE_NOT_OPEN', 'CHAT_FOREGROUND', 'BROWSER_NOT_RUNNING'].includes(error.code)) transient = true;
+      if (error.code === 'CHAT_PAGE_NOT_OPEN') {
+        this.browserWaitError = error;
+        mark.status = 'ready'; mark.reason = '消息页未打开；打开抖音消息页后继续检查。'; this.persist();
+        this.log('message.page_closed', { recipientId: contact.id, message: '消息页未打开，未切换页面，等待本人打开消息页。' });
+        return;
+      }
+      if (error.code === 'CHAT_FOREGROUND') {
+        mark.status = 'ready'; mark.reason = '专用浏览器在前台；切到后台或最小化后继续检查。'; this.persist();
+        this.log('message.foreground', { recipientId: contact.id, message: '专用浏览器在前台，未切换私信页。' });
+        return;
+      }
+      if (error.code === 'BROWSER_NOT_RUNNING') {
+        this.browserWaitError = error;
+        mark.status = 'ready'; mark.reason = '专用浏览器未运行；打开抖音后继续检查。'; this.persist();
+        this.log('message.browser_closed', { recipientId: contact.id, message: '专用浏览器未运行，未自动打开。' });
+        return;
+      }
+      if (mark.status === 'inflight') { mark.status = 'delivery-uncertain'; mark.reason = '发送被中断，需要人工核对。'; }
+      else if(signal.aborted||error.code==='CHAT_MAINTENANCE_REVOKED'){mark.status='ready';mark.reason='';if(mark.pending){mark.pending.phase='stopped-before-send';mark.pending.restartAllowed=(this.stopContext?.preservePending===true||error.code==='CHAT_MAINTENANCE_REVOKED')&&mark.pending.recoveryEvidence?.beforeDispatch===true;if(mark.pending.restartAllowed)allowMaintenanceRecovery(mark.pending);mark.reason=mark.pending.restartAllowed?'维护前未开始发送，待核对消息恢复。':'停止前的未答消息已保留，默认不补发。';}}
+      else { mark.status='paused';mark.reason=redact(error.message,[this.config?.apiKey]);mark.accountActionRequired=error.needsUserAction===true; if(error.code==='CHAT_CONVERSATION_IDENTITY_MISMATCH')mark.identityReviewRequired=true;this.backlogPause(mark,'waiting-contact-recheck'); }
+      this.persist(); if (!signal.aborted) this.log('contact.paused', { recipientId: contact.id, message: mark.reason });
+    } finally {
+      this.scheduleReadRetry(contact.id, mark, transient);
+    }
   }
   async close() { this.stopPolling(); if (this.runId) this.stop(); while (this.busy || this.starting || this.groupVideos?.running) await new Promise((resolve) => setTimeout(resolve, 20));await this.groupVideoDrain?.catch(()=>{}); await Promise.allSettled([this.notificationsTask, this.notificationCleanup]); await this.browser.close?.(); if(this.inspectorPromise) await this.inspectorPromise.then(inspector=>inspector.close()).catch(()=>{}); }
 }

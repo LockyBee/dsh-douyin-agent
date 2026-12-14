@@ -270,3 +270,20 @@ test('已有可信最新锚、模式变化和不可靠定位不能借恢复支�
   const changed = mode.identify('模式隔离', [relative(0, '新相对基线', { latestEndVerified: false })]); noneEligible(changed); assert.equal(mode.latestWindows.has('模式隔离'), false);
   noneEligible(mode.identify('模式隔离', [relative(0, '新相对基线')])); assert.equal(mode.latestWindows.has('模式隔离'), false);
 });
+
+test('去重用的历史窗口只存消息指纹，不保留正文或附件副本',()=>{
+  const tracker=new MessageIdentityTracker(), id='合成会话';
+  const msg=relative(0,'合成内容'.repeat(300),{nativeId:'sample',media:{type:'image',resources:[{resourceRef:'synthetic'}]}});
+  const [first]=tracker.identify(id,[msg]);
+  assert.equal(first.text,msg.text);
+  for(const entry of [tracker.windows.get(id)[0],tracker.latestWindows.get(id)[0],tracker.snapshots.get(id)[0][0]]){
+    assert.equal(entry.id,first.id);
+    assert.ok(entry.signature);
+    assert.equal('text' in entry,false);
+    assert.equal('media' in entry,false);
+  }
+  const [old,fresh]=tracker.identify(id,[msg,relative(1,'下一条')]);
+  assert.equal(old.id,first.id);
+  assert.equal(old.eligibleForReply,false);
+  assert.equal(fresh.eligibleForReply,true);
+});

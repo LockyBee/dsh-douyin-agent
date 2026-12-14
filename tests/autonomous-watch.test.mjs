@@ -69,6 +69,15 @@ test('已在推荐页时先等待作品加载，不为刚恢复的页面再次�
   assert.ok(checks >= 3);
 });
 
+test('旧版宿主复核提示保留诊断记录并提供继续观看入口', t => {
+  const { watch } = fixture(t);
+  const lastError = '专用浏览器宿主启动时间暂时无法核实，请稍后重试或运行一键自检；未重复打开窗口。';
+  fs.writeFileSync(watch.files.state, JSON.stringify({ sessionId: 'legacy-watch-session', status: 'failed', lastError }));
+  const state = watch.state();
+  assert.equal(state.lastError, lastError);
+  assert.deepEqual(state.recovery, { action: 'resume', message: '暂时连不上专用浏览器，稍后可点「继续观看」。' });
+});
+
 test('冷启动持续加载最多30秒且不调用模型，验证码与外站立即停止', async t => {
   for (const mode of ['loading', 'verification', 'foreign']) {
     const f = fixture(t), before = f.now(); let calls = 0;

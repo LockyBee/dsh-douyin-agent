@@ -10,7 +10,7 @@ import { publicDiscussionExcerpts, repeatsPublicDiscussion } from './comment-nov
 
 const stop = signal => signal?.throwIfAborted();
 const cleanDraft = value => String(value ?? '').replace(/[\u200B-\u200F\uFEFF]/g, '').trim();
-const EDITORS = ['.comment-input-container [contenteditable="true"]', '.comment-input-container textarea', '.comment-input-inner-container [contenteditable="true"]', '.comment-input-inner-container textarea', '[data-e2e="comment-input"] [contenteditable="true"]', 'textarea[data-e2e="comment-input"]', '[contenteditable="true"][data-e2e="comment-input"]'].map(selector => `${selector}:not([data-e2e="im-dialog"] *):not([data-e2e="danmaku-container"] *)`).join(',');
+const EDITORS = ['.comment-input-container [contenteditable="true"]', '.comment-input-container textarea', '.comment-input-inner-container [contenteditable="true"]', '.comment-input-inner-container textarea', '[data-e2e="comment-input"] [contenteditable="true"]', '[data-e2e="comment-input"] textarea', '[data-e2e="comment-panel"] [data-e2e="comment-editor"][contenteditable="true"]', '[data-e2e="comment-panel"] textarea[data-e2e="comment-editor"]', 'textarea[data-e2e="comment-input"]', '[contenteditable="true"][data-e2e="comment-input"]'].map(selector => `${selector}:not([data-e2e="im-dialog"] *):not([data-e2e="danmaku-container"] *)`).join(',');
 const BUTTONS = '[data-e2e="comment-post"],[data-e2e="comment-submit"],[data-e2e="comment-publish"],button,[role="button"],a,div,span';
 const LABELLED_BUTTONS = '[aria-label="发布"],[aria-label="发送"],[aria-label="发表评论"],[aria-label="发布评论"],[title="发布"],[title="发表评论"],[title="发布评论"]';
 const NATIVE_PUBLISH = '.commentInput-right-ct .oWdMk9B9 span.wchsYBpK';
@@ -28,9 +28,10 @@ import {writeDurableReceiptFile as write,createCommentReceiptBaseline,createShar
 async function composerScopeValid(root, expectedVideoId) {
   return root.evaluate((element, expected) => {
     if (element.closest('[data-e2e="im-dialog"],[data-e2e="danmaku-container"],[data-e2e="comment-item"],[data-e2e="comment-list"]')) return false;
-    const owner = element.closest('[data-aweme-id],[data-video-id]');
-    const videoId = owner?.getAttribute('data-aweme-id') || owner?.getAttribute('data-video-id');
-    return !videoId || videoId === expected;
+    for (let node = element; node; node = node.parentElement) {
+      if (['data-e2e-vid', 'data-e2e-aweme-id', 'data-aweme-id', 'data-video-id'].some(key => node.hasAttribute(key) && node.getAttribute(key) !== expected)) return false;
+    }
+    return true;
   }, expectedVideoId);
 }
 
@@ -106,8 +107,15 @@ async function prepareCommentPointer(page, locator, { check, signal, expectedVid
       const privateArea = '[data-e2e="im-dialog"],[data-e2e="conversation-item"],[data-e2e="comment-item"],[data-e2e="comment-list"],[data-e2e="danmaku-container"]';
       const scopes = [...document.querySelectorAll('[data-deepseek-comment-pointer-scope]')].filter(node => node.getAttribute('data-deepseek-comment-pointer-scope') === input.token), scope = scopes.length === 1 ? scopes[0] : null;
       if (!scope || scope.matches('body,html') || !scope.isConnected || !scope.contains(element) || !element.isConnected || element.closest(privateArea) || scope.closest(privateArea) || scope.querySelector(privateArea) || !visible(element)) return false;
-      const owner = scope.closest('[data-aweme-id],[data-video-id]');
-      const ownerMatches = () => { const current = scope.closest('[data-aweme-id],[data-video-id]'); if (current !== owner) return false; const values = [current?.getAttribute('data-aweme-id'), current?.getAttribute('data-video-id')].filter(Boolean); return values.every(value => value === input.expectedVideoId); };
+      const ownerSelector = '[data-e2e-vid],[data-e2e-aweme-id],[data-aweme-id],[data-video-id]';
+      const owner = scope.closest(ownerSelector);
+      const ownerMatches = () => {
+        if (scope.closest(ownerSelector) !== owner) return false;
+        for (let node = owner; node; node = node.parentElement?.closest(ownerSelector)) {
+          if (['data-e2e-vid', 'data-e2e-aweme-id', 'data-aweme-id', 'data-video-id'].some(key => node.hasAttribute(key) && node.getAttribute(key) !== input.expectedVideoId)) return false;
+        }
+        return true;
+      };
       if (!ownerMatches()) return false;
       const editorsInScope = () => [...scope.querySelectorAll('[contenteditable="true"],textarea'), ...(scope.matches('[contenteditable="true"],textarea') ? [scope] : [])];
       const entries = window.__deepseekCommentGeometryInputs ??= Object.create(null);
@@ -123,7 +131,11 @@ async function prepareCommentPointer(page, locator, { check, signal, expectedVid
         const candidates = [...document.querySelectorAll('[data-e2e="player-container"]')].filter(player => !player.closest(privateArea)).flatMap(player => [...player.querySelectorAll('video')].filter(visible).map(video => { const r = video.getBoundingClientRect(); return { id: /(?:^|\s)video_(\d+)(?:\s|$)/.exec(player.className || '')?.[1] || null, area: Math.max(0, Math.min(innerWidth, r.right) - Math.max(0, r.left)) * Math.max(0, Math.min(innerHeight, r.bottom) - Math.max(0, r.top)) }; })).sort((a, b) => b.area - a.area);
         if (candidates.length && candidates[0].id && candidates[0].id !== input.expectedVideoId) return false;
         if (candidates.length > 1 && candidates[0].area === candidates[1].area && candidates[0].id !== candidates[1].id) return false;
-        return routeId === input.expectedVideoId || candidates[0]?.id === input.expectedVideoId;
+        const active = [...document.querySelectorAll('[data-e2e="feed-active-video"]')].filter(node => visible(node) && !node.closest(privateArea));
+        if (active.length > 1) return false;
+        const feedId = active[0]?.getAttribute('data-e2e-vid') || active[0]?.closest('[data-e2e-aweme-id]')?.getAttribute('data-e2e-aweme-id');
+        if (feedId && feedId !== input.expectedVideoId) return false;
+        return routeId === input.expectedVideoId || candidates[0]?.id === input.expectedVideoId || feedId === input.expectedVideoId;
       };
       const iconMatches = () => {
         if (!input.icon) return true;
@@ -193,10 +205,46 @@ async function prepareCommentPointer(page, locator, { check, signal, expectedVid
 }
 
 
+async function openCommentPanel(page, videoId, check, signal) {
+  const active = page.locator('[data-e2e="feed-active-video"]');
+  const selector = '[data-e2e="video-player-comment"],[data-e2e="video-comment-icon-container"],[data-e2e="feed-comment-icon"]';
+  const scoped = active.locator(selector).filter({ visible: true });
+  const toggle = await scoped.count() ? scoped : page.locator(selector).filter({ visible: true });
+  if (await toggle.count() !== 1) return false;
+  await check(); stop(signal);
+  const button = await toggle.elementHandle({ timeout: 1200 });
+  if (!button) return false;
+  try {
+    if (!await button.evaluate((node, expected) => {
+      if (node.closest('[data-e2e="im-dialog"],[data-e2e="conversation-item"],[data-e2e="comment-item"],[data-e2e="comment-list"],[data-e2e="danmaku-container"],[aria-expanded="true"],[aria-disabled="true"]')) return false;
+      let bound = false;
+      for (let item = node; item; item = item.parentElement) {
+        for (const key of ['data-e2e-vid', 'data-e2e-aweme-id', 'data-aweme-id', 'data-video-id']) {
+          if (!item.hasAttribute(key)) continue;
+          if (item.getAttribute(key) !== expected) return false;
+          bound = true;
+        }
+      }
+      return bound || node.getAttribute('data-e2e') !== 'feed-comment-icon' || Boolean(node.closest('[data-e2e="feed-active-video"]'));
+    }, videoId)) return false;
+    stop(signal);
+    await button.click({ timeout: 1800 });
+    await check();
+    return true;
+  } finally {
+    await button.dispose().catch(() => {});
+  }
+}
+
 async function activateCommentEditor(page, expectedVideoId, check, signal) {
   let editors = page.locator(EDITORS).filter({ visible: true });
   if (await editors.count()) return editors;
   const lazy = page.locator('.comment-input-inner-container:not([data-e2e="im-dialog"] *):not([data-e2e="danmaku-container"] *)').filter({ visible: true });
+  const panels = page.locator('.comment-mainContent,[data-e2e="comment-panel"],[data-e2e="comment-list"]').filter({ visible: true });
+  if (!await lazy.count() && !await panels.count() && await openCommentPanel(page, expectedVideoId, check, signal)) {
+    await waitCommentState(async () => await editors.count() > 0 || await lazy.count() > 0, check, signal, 2000);
+    if (await editors.count()) return editors;
+  }
   if (await lazy.count() !== 1 || !await composerScopeValid(lazy, expectedVideoId)) return editors;
   const canActivate = await lazy.evaluate(element => {
     if (element.querySelector('[data-e2e="comment-reply-target"],.PPsJmqBy,img,video,audio,a,button,[role="button"]')) return false;
@@ -223,7 +271,7 @@ async function activateCommentEditor(page, expectedVideoId, check, signal) {
 }
 
 async function findCommentSubmit(editor, expectedVideoId) {
-  let root = editor.locator('xpath=ancestor-or-self::*[contains(concat(" ",normalize-space(@class)," ")," comment-input-container ") or contains(concat(" ",normalize-space(@class)," ")," comment-input-inner-container ") or @data-e2e="comment-input"][1]');
+  let root = editor.locator('xpath=ancestor-or-self::*[contains(concat(" ",normalize-space(@class)," ")," comment-input-container ") or contains(concat(" ",normalize-space(@class)," ")," comment-input-inner-container ") or @data-e2e="comment-input" or @data-e2e="comment-composer"][1]');
   let lastRoot = root;
   for (let level = 0; level < 5 && await root.count() === 1; level++) {
     if (!await composerScopeValid(root, expectedVideoId)) return { invalid: true };
@@ -345,13 +393,19 @@ export function readCommentDom(input) {
     if (!visible(player) || player.closest(privateArea) || ![...player.querySelectorAll('video')].some(visible)) continue;
     const id = /(?:^|\s)video_(\d+)(?:\s|$)/.exec(player.className || '')?.[1]; if (id) pageVideoIds.add(id);
   }
+  for (const card of document.querySelectorAll('[data-e2e="feed-active-video"]')) {
+    if (!visible(card) || card.closest(privateArea)) continue;
+    const id = card.getAttribute('data-e2e-vid') || card.closest('[data-e2e-aweme-id]')?.getAttribute('data-e2e-aweme-id');
+    if (id) pageVideoIds.add(id);
+  }
   if (pageVideoIds.size && (pageVideoIds.size !== 1 || !pageVideoIds.has(expectedVideoId))) return { rows: [] };
-  const panels = discussion ? [...document.querySelectorAll('.comment-mainContent,[data-e2e="comment-list"]')].filter(element =>
-    visible(element) && !element.closest(privateArea) && !element.parentElement?.closest('.comment-mainContent,[data-e2e="comment-list"]')) : [];
+  const panels = discussion ? [...document.querySelectorAll('.comment-mainContent,[data-e2e="comment-list"],[data-e2e="comment-panel"]')].filter(element =>
+    visible(element) && !element.closest(privateArea) && !element.parentElement?.closest('.comment-mainContent,[data-e2e="comment-list"],[data-e2e="comment-panel"]')) : [];
   if (discussion && panels.length !== 1) return { rows: [] };
   if (discussion) {
-    const owner = panels[0].closest('[data-aweme-id],[data-video-id]');
-    if (['data-aweme-id', 'data-video-id'].some(name => owner?.hasAttribute(name) && owner.getAttribute(name) !== expectedVideoId)) return { rows: [] };
+    for (let node = panels[0]; node; node = node.parentElement) {
+      if (['data-e2e-vid', 'data-e2e-aweme-id', 'data-aweme-id', 'data-video-id'].some(key => node.hasAttribute(key) && node.getAttribute(key) !== expectedVideoId)) return { rows: [] };
+    }
   }
   const rowSelector = detailed ? '[data-e2e="comment-item"],[data-e2e="comment-reply-item"]' : '[data-e2e="comment-item"]';
   const ownedBy = (row, selector) => [...row.querySelectorAll(selector)].filter(element => element.closest(rowSelector) === row);
@@ -420,8 +474,12 @@ export function readCommentDom(input) {
     const parent = row.parentElement?.closest(rowSelector);
     if (!visible(row) || row.closest(privateArea) || (!detailed && parent)) continue;
     const owned = selector => ownedBy(row, selector);
-    const ancestorVideoId = row.closest('[data-aweme-id],[data-video-id]')?.getAttribute('data-aweme-id') || row.closest('[data-video-id]')?.getAttribute('data-video-id');
-    if (ancestorVideoId && ancestorVideoId !== expectedVideoId) continue;
+    const ids = new Set();
+    for (let node = row; node; node = node.parentElement) {
+      for (const key of ['data-e2e-vid', 'data-e2e-aweme-id', 'data-aweme-id', 'data-video-id']) if (node.hasAttribute(key)) ids.add(node.getAttribute(key));
+    }
+    if (ids.size > 1 || ids.size && !ids.has(expectedVideoId)) continue;
+    const ancestorVideoId = [...ids][0];
     const videoBound = ancestorVideoId === expectedVideoId || pageVideoIds.size === 1 && pageVideoIds.has(expectedVideoId);
     const rawId = commentIdOf(row);
     const baseContent = '[data-e2e="comment-content"],.comment-item-content,.FduGc_lz > .Sh1Da424';
@@ -467,14 +525,7 @@ export async function readPublicCommentsFromPage(page, { videoId, limit = 5, sig
   await check();
   const snapshot = () => page.evaluate(readCommentDom, { expectedVideoId: videoId, discussion: true, detailed: true });
   let current = await snapshot();
-  if (!current.panelVisible) {
-    const toggle = page.locator('[data-e2e="video-player-comment"],[data-e2e="video-comment-icon-container"]')
-      .filter({ visible: true });
-    if (await toggle.count() === 1 && await toggle.evaluate(element => !element.closest('[data-e2e="im-dialog"],[data-e2e="comment-item"],[data-e2e="comment-list"]'))) {
-      await check();
-      await toggle.click({ timeout: 1800 });
-    }
-  }
+  if (!current.panelVisible) await openCommentPanel(page, videoId, check, signal);
   await waitCommentState(async () => ((current = await snapshot()).rows.length > 0), check, signal, 2000);
   const top = current.rows.filter(row => !Object.hasOwn(row, 'parentCommentId'))
     .sort((a, b) => (b.likeCount ?? -1) - (a.likeCount ?? -1)).slice(0, limit);

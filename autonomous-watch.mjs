@@ -31,6 +31,7 @@ const stopActions = new Map([
   ['WATCH_PLAYBACK_PAUSED', 'resume'],
   ['WATCH_WORK_UNAVAILABLE', 'resume'],
   ['WATCH_SWITCH_UNCONFIRMED', 'resume'],
+  ['BROWSER_HOST_IDENTITY_UNVERIFIED', 'resume'],
   ['WATCH_COMMENT_UNCERTAIN', 'review-comments'],
 ]);
 const previousStopActions = new Map([
@@ -47,6 +48,7 @@ const previousStayErrors = new Set([
 ]);
 function watchRecovery({ status, lastError, lastErrorCode }) {
   if (!lastError || !['failed', 'needs_user'].includes(status)) return null;
+  if (lastError.startsWith('专用浏览器宿主启动时间暂时无法核实')) return { action: 'resume', message: '暂时连不上专用浏览器，稍后可点「继续观看」。' };
   if (previousStayErrors.has(lastError)) return { action: 'resume', message: '播放状态发生变化，观看已暂停。' };
   return { action: stopActions.get(lastErrorCode) || previousStopActions.get(lastError) || 'diagnostics', message: lastError };
 }
@@ -286,6 +288,26 @@ export class AutonomousWatch {
       current = await this.execute('douyin_status');
     }
   }
+  async settledSwitch(result, previousId) {
+    if (result?.reasonCode !== 'switch-not-confirmed' || result.changed !== false
+        || result.before?.id !== previousId || result.staleObservation) return null;
+    const deadline = this.now() + 2000;
+    let seen = null;
+    for (let attempt = 0; attempt < 8 && this.now() < deadline; attempt++) {
+      this.assertAllowed();
+      await this.delayImpl(Math.min(250, deadline - this.now()), this.abort.signal);
+      const snapshot = await this.execute('douyin_status', {}, {allowLoading:true});
+      const state = snapshot.state || snapshot;
+      if (this.now() > deadline || state.videoSelection?.identityConflict || state.videoSelection?.ambiguous) return null;
+      let origin;
+      try { origin = new URL(state.url).origin; } catch { return null; }
+      if (origin !== 'https://www.douyin.com') return null;
+      const work = state.unsupportedPage ? null : playingWork(state);
+      if (work && work === seen && currentWorkId(state) !== previousId) return snapshot;
+      seen = work;
+    }
+    return null;
+  }
   async recoverAfterStay(current, previousId) {
     const deadline = this.now() + 4000;
     let seenWork = null, ended = false;
@@ -302,6 +324,8 @@ export class AutonomousWatch {
         const nextState = next.state || next;
         const alreadyChanged = next.staleObservation === true && next.reasonCode === 'observed-video-changed' && next.expectedVideoId === previousId;
         if ((next.changed === true || alreadyChanged) && playingWork(nextState) && currentWorkId(nextState) !== previousId) return next;
+        const settled = await this.settledSwitch(next, previousId);
+        if (settled) return settled;
         throw failure('视频已播完，暂时没能切到下一条。', 'needs_user', 'WATCH_SWITCH_UNCONFIRMED');
       }
       ended = atEnd;
@@ -531,6 +555,7 @@ export class AutonomousWatch {
         current = await this.execute('douyin_open', {}, { allowLoading: true });
       }
       current = await this.readyAtStartup(current);
+      let resampledPauseId = null;
       while (true) {
         this.assertAllowed();
         const options=this.optionsService.state().policy;
@@ -584,7 +609,30 @@ export class AutonomousWatch {
         this.reportSkippedReaction(skippedReaction);
         this.invalidDecisionStreak=0;this.save({decisionRetry:null});
         current = await this.execute('douyin_status');
+        const returned = current.state || current;
+        if (decision.action !== 'stop' && readyVideo(returned) && returned.video.id === observedState.video.id
+            && returned.video.ended === true && !returned.videoSelection?.identityConflict && !returned.videoSelection?.ambiguous) {
+          current = await this.recoverAfterStay(current, observedState.video.id);
+          this.save({ lastDecision: null, usage: result.usage });
+          this.onEvent({ type: 'watch.decision-discarded', action: decision.action, reasonCode: 'observed-video-ended' });
+          continue;
+        }
+        if (decision.action !== 'stop' && readyVideo(returned) && returned.video.id === observedState.video.id
+            && returned.video.paused === true && resampledPauseId !== observedState.video.id
+          && !returned.videoSelection?.identityConflict && !returned.videoSelection?.ambiguous) {
+          // 只复查，不替用户按播放。恢复后重新观察，不能沿用暂停前的互动决定。
+          const reread = await this.execute('douyin_status');
+          const checked = reread.state || reread;
+          if (playingWork(checked) === 'video:' + observedState.video.id && !checked.videoSelection?.ambiguous) {
+            resampledPauseId = observedState.video.id;
+            current = reread;
+            this.save({lastDecision:null, usage:result.usage});
+            this.onEvent({type:'watch.decision-discarded', action:decision.action, reasonCode:'transient-pause'});
+            continue;
+          }
+        }
         if (decision.action !== 'stop') current = await this.readyAfterModel(current);
+        resampledPauseId = null;
         const freshState = current.state || current, freshAt = this.now(), modelWaitSeconds = (freshAt - observedAt) / 1000;
         if (decision.action !== 'stop' && freshState.video?.id !== observedState.video.id) {
           if (!readyWork(freshState)&&!isLivePreview(freshState)&&!isLiveRoom(freshState) || readyVideo(freshState)&&freshState.video.paused !== false) throw failure('模型等待后作品已变化，但新作品尚未就绪或已暂停，未执行旧决策。', 'needs_user');
@@ -618,6 +666,14 @@ export class AutonomousWatch {
             continue;
           }
           if (current.changed === false || !readyWork(current.state || current)&&!isLivePreview(current.state||current) || currentWorkId(current.state||current) === observedState.video.id) {
+            const settled = await this.settledSwitch(current, observedState.video.id);
+            if (settled) {
+              // 迟到的换片只能确认当前作品，不据此学习快划偏好。
+              current = settled;
+              this.save({ lastDecision: null });
+              this.onEvent({ type: 'watch.playback-recovered', reasonCode: 'switch-settled' });
+              continue;
+            }
             const reasonCode = current.reasonCode || (!readyVideo(current.state || current) ? 'autonomous-switch-not-ready' : (current.state || current).video.id === observedState.video.id ? 'autonomous-switch-same-id' : 'autonomous-switch-changed-false');
             this.recordSwitchFailure('douyin_next',{...current,before:current.before||observedState.video,reasonCode},{startedAt:switchStartedAt,expectedVideoId:observedState.video.id,stage:'autonomous-verification'});
             throw failure('未确认切换到另一条就绪作品，已停止自主观看。', 'failed', 'WATCH_SWITCH_UNCONFIRMED');

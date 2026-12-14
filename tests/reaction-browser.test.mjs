@@ -90,3 +90,87 @@ test('私信面板、验证或账号不明时不操作；不会自己导航开�
     await assert.rejects(f.run()); assert.equal(await f.page.evaluate(() => window.clicks), 0);
   }
 });
+
+test('反馈31：新版推荐流的点赞、收藏有明确状态才操作，回读已选中后不重复', async t => {
+  for (const action of ['like', 'favorite']) {
+    const f = await fixture(t, { action });
+    await f.page.evaluate(action => {
+      const root = document.querySelector('section');
+      root.removeAttribute('data-aweme-id'); root.dataset.e2eAwemeId = '12345'; root.dataset.e2e = 'feed-active-video';
+      root.innerHTML = '<div data-active="false">操作</div>';
+      const node = root.firstChild;
+      node.dataset.e2e = action === 'like' ? 'video-player-digg' : 'video-player-collect';
+      node.onclick = () => { window.clicks++; node.dataset.active = 'true'; };
+    }, action);
+    assert.equal((await f.run()).verified, true);
+    assert.equal((await f.run()).alreadyActive, true);
+    assert.equal(await f.page.evaluate(() => window.clicks), 1);
+  }
+});
+
+test('反馈31：新控件未标状态、作品冲突或点击前选中时不操作', async t => {
+  const f = await fixture(t);
+  await f.page.evaluate(() => {
+    const root = document.querySelector('section');
+    root.dataset.e2eAwemeId = '12345';
+    root.innerHTML = '<div data-e2e="video-player-digg">点赞</div>';
+    root.firstChild.onclick = () => window.clicks++;
+  });
+  assert.equal(await f.page.evaluate(readReactionTarget, f.input), null);
+  await f.page.evaluate(() => { document.querySelector('section').dataset.e2eAwemeId = '999'; document.querySelector('section div').dataset.active = 'false'; });
+  assert.equal(await f.page.evaluate(readReactionTarget, f.input), null);
+  await f.page.evaluate(() => { document.querySelector('section').dataset.e2eAwemeId = '12345'; });
+  f.hooks.authorize = async ({ phase }) => { if (phase === 'before-click') await f.page.evaluate(() => { document.querySelector('section div').dataset.active = 'true'; }); };
+  assert.equal((await f.run()).verified, false);
+  assert.equal(await f.page.evaluate(() => window.clicks), 0);
+});
+
+test('反馈31：实际页面解析支持推荐流新编号，播放器与卡片不一致时拒绝', async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<section data-e2e="feed-active-video" data-e2e-aweme-id="123456789012345"><div data-e2e="player-container"><video></video></div></section>' }));
+  await page.goto('https://www.douyin.com/?recommend=1');
+  assert.equal((await page.evaluate(readPageState)).video.id, '123456789012345');
+  await page.locator('section div').evaluate(node => node.className = 'video_999999999999999');
+  assert.equal((await page.evaluate(readPageState)).videoSelection.identityConflict, true);
+});
+
+test('Edge 159 推荐卡使用 data-e2e-vid 和对应的点赞收藏状态，屏外预载不参与', async t => {
+  for (const action of ['like', 'favorite']) {
+    const f = await fixture(t, { action });
+    await f.page.evaluate(action => {
+      const root = document.querySelector('section');
+      root.removeAttribute('data-aweme-id'); root.dataset.e2eVid = '12345'; root.dataset.e2e = 'feed-active-video';
+      root.innerHTML = '<div>操作</div><div data-e2e="video-info" data-e2e-aweme-id="12345"></div>';
+      const node = root.firstChild;
+      node.dataset.e2e = action === 'like' ? 'video-player-digg' : 'video-player-collect';
+      node.dataset.e2eState = action === 'like' ? 'video-player-no-digged' : 'video-player-no-collect';
+      node.onclick = () => { window.clicks++; node.dataset.e2eState = action === 'like' ? 'video-player-is-digged' : 'video-player-is-collected'; };
+      const next = root.cloneNode(true); next.style.transform = 'translateY(1200px)'; root.after(next);
+    }, action);
+    assert.equal((await f.run()).verified, true);
+    assert.equal((await f.run()).alreadyActive, true);
+    assert.equal(await f.page.evaluate(() => window.clicks), 1);
+    await f.page.evaluate(() => document.querySelector('section div').dataset.e2eState = 'unknown');
+    assert.equal(await f.page.evaluate(readReactionTarget, f.input), null);
+  }
+});
+
+test('主页是 self 时使用本人登录资料核对，链接没变但账号切换也不能点击', async t => {
+  for (const change of [false, true]) {
+    const f = await fixture(t);
+    await f.page.evaluate(() => {
+      const link = document.querySelector('.tab-user_self a');
+      link.href = '/user/self';
+      link.__reactFiber$test = { memoizedProps: { userInfo: { isLogin: true, statusCode: 0, info: { secUid: 'fixture-account' } } } };
+    });
+    f.hooks.authorize = async ({phase}) => {
+      if (change && phase === 'before-click') await f.page.evaluate(() => {
+        document.querySelector('.tab-user_self a').__reactFiber$test.memoizedProps.userInfo.info.secUid = 'fixture-other';
+      });
+    };
+    const result = await f.run();
+    assert.equal(result.verified, !change);
+    assert.equal(await f.page.evaluate(() => window.clicks), change ? 0 : 1);
+  }
+});

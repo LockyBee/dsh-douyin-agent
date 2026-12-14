@@ -4,6 +4,16 @@ import { randomUUID } from 'node:crypto';
 import { resolveRuntimePaths } from './runtime-paths.mjs';
 
 const actions = ['like', 'favorite'];
+const outcomes = ['confirmed', 'not-sent'];
+const unresolvedStatus = status => ['reserved', 'clicking', 'uncertain'].includes(status);
+const pending = item => unresolvedStatus(item.status) && !item.resolution;
+function exited(owner) {
+  if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0 || owner.pid > 0x7fffffff) return false;
+  try { process.kill(owner.pid, 0); return false; }
+  catch (error) { return error.code === 'ESRCH'; }
+}
+const summary = ({ action, videoId, status, operationId, resolution }) =>
+  ({ action, videoId, status: resolution ? 'resolved-' + resolution.outcome : status, operationId });
 const fail = (message, code = 'REACTION_BLOCKED') => Object.assign(new Error(message), { status: 409, code });
 const id = value => typeof value === 'string' && /^\d{1,64}$/.test(value);
 function read(file, fallback) {
@@ -46,15 +56,56 @@ export class VideoReactions {
   ledger() {
     const ledger = read(this.files.ledger, { version: 1, operations: [] });
     if (ledger?.version !== 1 || !Array.isArray(ledger.operations) || ledger.operations.some(item => !item || !id(item.videoId) || !actions.includes(item.action) || !['reserved', 'clicking', 'confirmed', 'already-active', 'not-sent', 'uncertain'].includes(item.status) || typeof item.operationId !== 'string') || new Set(ledger.operations.map(item => `${item.videoId}:${item.action}`)).size !== ledger.operations.length) throw fail('点赞收藏回执损坏，未重置历史。');
+    const ids = new Set();
+    for (const item of ledger.operations) {
+      if (!item.operationId || ids.has(item.operationId)) throw fail('点赞收藏记录编号重复或缺失。');
+      ids.add(item.operationId);
+      if (item.resolution !== undefined && (!unresolvedStatus(item.status) || !outcomes.includes(item.resolution?.outcome) ||
+          !Number.isFinite(Date.parse(item.resolution?.at)) || item.resolution?.by !== 'user')) throw fail('互动核对记录无效。');
+    }
     return ledger;
   }
   state() {
-    const policy = this.policy(), ledger = this.ledger();
-    return { protocol: 'video-reactions-v1', policy: { like: policy.like, favorite: policy.favorite }, paused: ledger.operations.some(item => ['reserved', 'clicking', 'uncertain'].includes(item.status)) || Boolean(read(this.files.send, null)), recent: ledger.operations.slice(-20).map(({ action, videoId, status, operationId }) => ({ action, videoId, status, operationId })) };
+    const { like, favorite } = this.policy(), { operations } = this.ledger();
+    const owner = read(this.files.send, null);
+    const unresolved = operations.filter(pending);
+    const orphan = exited(owner);
+    const busy = Boolean(owner) && !orphan;
+    return {
+      protocol: 'video-reactions-v1', policy: { like, favorite }, busy,
+      paused: Boolean(owner) || unresolved.length > 0,
+      needsReview: busy ? [] : unresolved.filter(item => !owner || owner.token === item.operationId).map(summary),
+      recoveryRequired: orphan && !unresolved.some(item => owner.token === item.operationId),
+      recent: operations.slice(-20).map(summary),
+    };
+  }
+  resolve(input, { explicit = false } = {}) {
+    if (!explicit || !input || typeof input.operationId !== 'string' || !input.operationId ||
+        !outcomes.includes(input.outcome) || Object.keys(input).some(key => !['operationId', 'outcome'].includes(key))) {
+      throw Object.assign(fail('请先在抖音核对这条互动。'), { status: 400 });
+    }
+    return this.control(() => {
+      const owner = read(this.files.send, null);
+      if (this.active || owner && !exited(owner)) throw fail('互动正在处理，请稍后再核对。');
+      const ledger = this.ledger();
+      const item = ledger.operations.find(row => row.operationId === input.operationId);
+      if (!item || !pending(item)) throw fail('这条互动无需核对，请刷新。');
+      if (owner) {
+        const current = read(this.files.send, null);
+        if (owner.token !== item.operationId || current?.token !== owner.token || current.pid !== owner.pid || !exited(current))
+          throw fail('无法核对这次互动的进程，保留原记录。');
+        fs.renameSync(this.files.send, this.files.send + '.recovered-' + randomUUID());
+      }
+      // 保留原始回执和作品去重记录。人工核对只解除后续作品的暂停。
+      item.resolution = { outcome: input.outcome, at: new Date(this.now()).toISOString(), by: 'user' };
+      write(this.files.ledger, ledger);
+      return this.state();
+    });
   }
   context(videoId) {
-    const state = this.state(), operations = this.ledger().operations;
-    return Object.fromEntries(actions.map(action => [action, state.policy[action] && !state.paused && !operations.some(item => item.videoId === videoId && item.action === action)]));
+    const { operations } = this.ledger(), policy = this.policy();
+    if (operations.some(pending) || read(this.files.send, null)) return { like: false, favorite: false };
+    return Object.fromEntries(actions.map(action => [action, policy[action] && !operations.some(item => item.videoId === videoId && item.action === action)]));
   }
   configure(input, { explicit = false } = {}) {
     if (!explicit) throw fail('点赞收藏开关只能由用户设置。');
@@ -69,7 +120,7 @@ export class VideoReactions {
     const time = this.videoLimits.state(), worker = read(path.join(this.stateDir, 'watch-loop.lock'), null);
     if (!time.allowed || time.session?.status !== 'active' || !time.session.id || sessionId && time.session.id !== sessionId || !watchRunId || worker?.pid !== process.pid || worker.source !== this.source || worker.runId !== watchRunId || worker.sessionId !== time.session.id || worker.status !== 'running') throw fail('点赞收藏只作用于当前入口正在运行的同一自主观看。');
     if (read(path.join(this.stateDir, 'watch-stop.request.json'), null)?.runId === watchRunId) throw fail('用户已停止观看。');
-    if (this.ledger().operations.some(item => item.operationId !== operationId && ['reserved', 'clicking', 'uncertain'].includes(item.status))) throw fail('上次互动尚未确认，不自动重试。');
+    if (this.ledger().operations.some(item => item.operationId !== operationId && pending(item))) throw fail('上次互动尚未确认，不自动重试。');
     const observation = this.personaMemory.snapshot().recentObservations?.find(item => item.id === input.evidenceId);
     if (!observation || observation.videoId !== input.videoId || observation.url !== `https://www.douyin.com/video/${input.videoId}` || !observation.sources?.includes(this.source) || observation.privacy !== 'internal-reference' || observation.visibility !== 'account-visible-unverified') throw fail('没有当前入口对同一作品的真实观察。');
     return time.session.id;
@@ -88,7 +139,7 @@ export class VideoReactions {
     try { descriptor = fs.openSync(this.files.send, 'wx', 0o600); } catch (error) { if (error.code === 'EEXIST') throw fail('另一个入口正在互动，未重复执行。'); throw error; }
     try { fs.writeFileSync(descriptor, JSON.stringify({ pid: process.pid, token: operationId })); } finally { fs.closeSync(descriptor); }
     const abort = new AbortController(), combined = AbortSignal.any([abort.signal, ...(signal ? [signal] : []), AbortSignal.timeout(20_000)]), completion = Promise.withResolvers();
-    let reserved = false, clicking = false, finished = false, sessionId, releaseDispatch;
+    let reserved = false, clicking = false, dispatched = false, finished = false, sessionId, releaseDispatch;
     this.active = { action: input.action, abort, completion: completion.promise };
     try {
       this.control(() => {
@@ -105,9 +156,10 @@ export class VideoReactions {
         return true;
       };
       authorize.beginDispatch = () => {
-        if (finished || !clicking || releaseDispatch) throw fail('互动缺少唯一的最终点击许可。');
+        if (finished || !clicking || dispatched) throw fail('互动缺少唯一的最终点击许可。');
         const release = this.acquireControl();
         try { this.allowed(input, { signal: combined, watchRunId, operationId, sessionId }); } catch (error) { release(); throw error; }
+        dispatched = true;
         releaseDispatch = release;
         return () => { releaseDispatch?.(); releaseDispatch = null; };
       };
@@ -116,8 +168,8 @@ export class VideoReactions {
         return reactToVideo(this.controller, request, controls);
       });
       const result = await react({ action: input.action, expectedVideoId: input.videoId }, { signal: combined, authorize });
-      const valid = result?.videoId === input.videoId && result.action === input.action && result.active === true && result.verified === true;
-      const confirmed = clicking && valid && result.alreadyActive !== true;
+      const valid = result?.deliveryUncertain !== true && result?.videoId === input.videoId && result.action === input.action && result.active === true && result.verified === true;
+      const confirmed = dispatched && valid && result.alreadyActive !== true;
       const already = !clicking && valid && result.alreadyActive === true;
       const uncertain = !confirmed && !already && (clicking || result?.deliveryUncertain === true);
       this.update(operationId, { status: confirmed ? 'confirmed' : already ? 'already-active' : uncertain ? 'uncertain' : 'not-sent', completedAt: new Date(this.now()).toISOString() });

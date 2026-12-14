@@ -593,3 +593,28 @@ test('持久基线分享：写入、刷盘、换入失败均零发送点击，�
 test('持久基线分享：收据刷盘期间取消后不迟发，保留基线而不再次输入',async()=>{
   const f=await fixture(),abort=new AbortController();try{const record=f.forwarder.record.bind(f.forwarder);f.forwarder.record=operation=>{record(operation);if(operation.status==='clicking'&&operation.baseline)abort.abort(new Error('合成刷盘期间取消'));};let rejected;try{await f.forwarder.forwardAutonomous({recipientId,expectedVideoId:'12345'},{authorize:autonomousAuthorization(),signal:abort.signal});}catch(error){rejected=error;}assert.equal(await f.page.evaluate(()=>window.sent),0);assert.match(rejected?.message||'',/取消/);const row=f.forwarder.receipts().operations.at(-1);assert.equal(row.status,'not-sent');assert.equal(checkShareBaseline(row,'native-card').available,true);}finally{await f.cleanup();}
 });
+
+test('推荐流群短号、行和按钮目标必须一致，重复行或显式会话冲突不可发送', async () => {
+  const page = await browser.newPage();
+  const key = 'rendered:conversation:' + hash('123456');
+  const contact = { ...stable('group', true), name: '合成测试群', nativeId: null, id: 'conv:' + hash(key), identityKind: 'rendered-conversation', identityHash: hash(key), identityBinding: 'binding:' + hash('group\0' + key) };
+  try {
+    await page.setContent('<div data-e2e="video-share-container"><div><div class="otFjqQEX" data-is-group="true"><button class="xu0OjnsQ" data-userid="123456">分享</button></div></div></div>');
+    const read = async (overrides = {}) => {
+      await page.evaluate(overrides => {
+        document.querySelector('.otFjqQEX').parentElement.__reactProps$fixture = { children: { props: { user: { type: 2, uid: '123456', conversationShortId: '123456', ...overrides } } } };
+      }, overrides);
+      return (await page.evaluate(readForwardPanelDom)).rows;
+    };
+    const rows = await read();
+    assert.equal(selectForwardRecipient(rows, contact).isGroup, true);
+    assert.throws(() => selectForwardRecipient([...rows,...rows], contact));
+    for (const override of [{type:1},{uid:'other'},{conversationShortId:'other'},{conversationId:'other'},{conversationShortId:null}]) {
+      const changed = await read(override);
+      assert.throws(() => selectForwardRecipient(changed, contact));
+    }
+    await page.locator('button').evaluate(node => node.dataset.userid='other');
+    const changed = await read();
+    assert.throws(() => selectForwardRecipient(changed, contact));
+  } finally { await page.close(); }
+});

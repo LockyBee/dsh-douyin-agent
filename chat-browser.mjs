@@ -5,7 +5,7 @@ import { lookup } from 'node:dns/promises';
 import { request as httpsRequest } from 'node:https';
 import { Readable } from 'node:stream';
 import { BrowserController } from './core.mjs?v=9';
-import { browserPageLabel } from './browser-pages.mjs';
+import { browserPageAliases, browserPageLabel } from './browser-pages.mjs';
 import { messageFingerprint, messageContent, messageWatermark, compareMessageWatermark, checkPrivateVideoAccess } from './chat-message.mjs';
 import { MessageIdentityTracker } from './message-tracker.mjs';
 import { matchesAuthorizedContact, hasStableConversationIdentity } from './contact-authorization.mjs';
@@ -20,6 +20,9 @@ const stop = signal => signal?.throwIfAborted();
 const mediaUnavailable = message => Object.assign(new Error(message), { code: 'CHAT_MEDIA_UNAVAILABLE' });
 const mediaChanged = message => Object.assign(new Error(message), { code: 'CHAT_MEDIA_MESSAGE_CHANGED' });
 const accountBlocked = message => Object.assign(new Error(message), { code: 'CHAT_ACCOUNT_ACTION_REQUIRED', needsUserAction: true });
+const quotedContent = '[data-e2e="message-quote"],[data-e2e="message-reply-preview"],[class*="MessageItemReply"],[class*="MessageItemQuote"],[class*="QuoteMessage"]';
+const sharedCard = '[class*="MessageItemShareAwemecontainer"],[data-e2e="shared-video-card"]';
+const attachmentSelector = (id, selector) => `[data-deepseek-message-id="${id}"] :is(${selector}):not(:is(${quotedContent}) *)`;
 const cardFingerprint = message => messageFingerprint({ ...message, media: { ...message.media, videoId: undefined, url: undefined } });
 
 function linkedSharedVideo(message, flags) {
@@ -166,11 +169,14 @@ export async function readContactDom() {
   };
   const renderedIdentity = async row => {
     const keys = Object.getOwnPropertyNames(row).filter(key => key.startsWith('__reactProps$'));
-    if (keys.length !== 1) return { identityKey: null, identitySource: null, identityConflict: keys.length > 1 };
+    const fiberKeys = Object.getOwnPropertyNames(row).filter(key => key.startsWith('__reactFiber$'));
+    if (keys.length > 1 || fiberKeys.length > 1) return { identityKey: null, identitySource: null, identityConflict: true };
+    if (!keys.length && !fiberKeys.length) return { identityKey: null, identitySource: null, identityConflict: false };
     const identities = new Map(), types = new Set(), seen = new Set();
-    const inspect = (value, conversation = false) => {
+    const inspect = (value, conversation = false, groupOnly = false) => {
       if (!value || typeof value !== 'object') return;
       for (const [family, fields] of [['conversation', ['conversationId', ...(conversation ? ['id'] : [])]], ['conversation-short', ['conversationShortId', ...(conversation ? ['shortId'] : [])]], ['group', ['groupId']], ['user', ['secUid', ...(conversation ? ['_toParticipantSecUserId'] : [])]], ['user-id', ['userId']]]) {
+        if (groupOnly && (family === 'user' || family === 'user-id')) continue;
         for (const field of fields) { const id = own(value, field); if (typeof id !== 'string' && !Number.isSafeInteger(id)) continue; const normalized = String(id).trim(); if (normalized && normalized.length <= 512) { const set = identities.get(family) ?? new Set(); set.add(normalized); identities.set(family, set); } }
       }
       if (typeof own(value, 'groupId') === 'string' && /^\d{1,64}$/.test(own(value, 'groupId'))) types.add('group');
@@ -184,27 +190,37 @@ export async function readContactDom() {
       for (const child of (Array.isArray(children) ? children : [children]).slice(0, 100)) visit(own(child, 'props'), depth + 1);
     };
     // 只读取已渲染行的三层 children props 和明确会话对象的标量身份，不执行 getter。
-    visit(own(row, keys[0]), 0);
-    const groupEligible = () => row.getAttribute('data-conversation-type') === 'group' || row.getAttribute('data-is-group') === 'true' || Boolean(row.querySelector('[class*="GroupAvatar"],[data-e2e="group-avatar"]')) || types.has('group') || !row.querySelector('a[href*="/user/"]') && /[,，、]/.test(row.querySelector('.conversationConversationItemtitle,[data-e2e="conversation-name"]')?.textContent || '');
-    const groupRoots = () => { const roots = [own(row, keys[0])], fiberKeys = Object.getOwnPropertyNames(row).filter(key => key.startsWith('__reactFiber$')); if (fiberKeys.length !== 1) return roots; let fiber = own(row, fiberKeys[0]); for (let depth = 0; fiber && typeof fiber === 'object' && depth < 4; depth++, fiber = own(fiber, 'return')) roots.push(fiber); return roots; };
+    if (keys.length) visit(own(row, keys[0]), 0);
+    const rowModels = groupRowConversations(row);
+    const explicitGroup = rowModels.some(model => own(model, 'conversationType') === 'group' || own(model, 'type') === 'group' || typeof own(model, 'groupId') === 'string' && /^\d{1,64}$/.test(own(model, 'groupId')));
+    const groupEligible = () => explicitGroup || row.getAttribute('data-conversation-type') === 'group' || row.getAttribute('data-is-group') === 'true' || Boolean(row.querySelector('[class*="GroupAvatar"],[data-e2e="group-avatar"]')) || types.has('group') || !row.querySelector('a[href*="/user/"]') && /[,，、]/.test(row.querySelector('.conversationConversationItemtitle,[data-e2e="conversation-name"]')?.textContent || '');
+    const groupRoots = () => { const roots = [keys.length ? own(row, keys[0]) : null], fiberKeys = Object.getOwnPropertyNames(row).filter(key => key.startsWith('__reactFiber$')); if (fiberKeys.length !== 1) return roots; let fiber = own(row, fiberKeys[0]); for (let depth = 0; fiber && typeof fiber === 'object' && depth < 4; depth++, fiber = own(fiber, 'return')) roots.push(fiber); return roots; };
     const initialGroupRoots = groupEligible() ? groupRoots() : null;
-    const initialGroupConversations = groupEligible() ? groupRowConversations(row) : null;
+    const initialGroupConversations = groupEligible() ? rowModels : null;
     const initialGroupOwners = initialGroupConversations?.map(value => Object.getPrototypeOf(value));
     const groupSignature = () => JSON.stringify([groupEligible(), row.getAttribute('data-conversation-type'), row.getAttribute('data-is-group'), groupRowConversations(row).map(value => groupPrototypeIdentity(value).signature)]);
     const initialGroupSignature = groupEligible() ? groupSignature() : null;
     let prototypeConflict = false;
-    if (groupEligible()) for (const value of groupRowConversations(row)) {
+    if (initialGroupConversations) for (const value of initialGroupConversations) {
+      // 列表组件可能只在 memoizedProps 中保存会话对象。群内成员的标识不能绑定群。
+      inspect(value, true, true);
+      if (Object.getOwnPropertyDescriptor(value, 'groupId')?.get) prototypeConflict = true;
       const group = groupPrototypeIdentity(value); prototypeConflict ||= group.conflict;
       for (const [family, id] of [['conversation', group.id], ['conversation-short', group.shortId]]) if (id) { const set = identities.get(family) ?? new Set(); set.add(id); identities.set(family, set); }
     }
     if (prototypeConflict || [...identities.values()].some(values => values.size !== 1) || types.size > 1) return { identityKey: null, identitySource: null, identityConflict: true };
-    const selected = [...identities].find(([family]) => ['conversation', 'conversation-short', 'group'].includes(family)) ?? [...identities].find(([family]) => family === 'user') ?? [...identities][0];
+    const family = ['conversation', 'conversation-short', 'group', 'user', 'user-id'].find(key => identities.has(key));
+    const selected = family && [family, identities.get(family)];
     if (!selected) return { identityKey: null, identitySource: null, identityConflict: false, renderedType: [...types][0] ?? null };
     const fingerprint = await digest([...selected[1]][0]);
     if (initialGroupSignature !== null && (!row.isConnected || initialGroupSignature !== groupSignature() || JSON.stringify(groupRoots().map((value, index) => value === initialGroupRoots[index])) !== JSON.stringify(initialGroupRoots.map(() => true)) || JSON.stringify(groupRowConversations(row).map((value, index) => value === initialGroupConversations[index] && Object.getPrototypeOf(value) === initialGroupOwners[index])) !== JSON.stringify(initialGroupConversations.map(() => true)))) return { identityKey: null, identitySource: null, identityConflict: true };
     return { identityKey: fingerprint ? `${selected[0]}:${fingerprint}` : null, identitySource: fingerprint ? 'rendered-row-metadata' : null, identityConflict: false, renderedType: [...types][0] ?? null };
   };
-  const dialog = document.querySelector('[data-e2e="im-dialog"]');
+  const dialogs = [...document.querySelectorAll('[data-e2e="im-dialog"]')].filter(node => {
+    const rect = node.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== 'hidden';
+  });
+  const dialog = dialogs.length === 1 ? dialogs[0] : null;
   return Promise.all([...(dialog?.querySelectorAll('[data-e2e="conversation-item"]') ?? [])].map(async (row, index) => {
     const metadata = await renderedIdentity(row);
     let profileUrl = null;
@@ -225,7 +241,7 @@ export async function readContactDom() {
     const groupImages = [...(groupAvatar?.querySelectorAll('img') ?? [])].map(image => resource(image.getAttribute('src'))).filter(Boolean).sort();
     const avatar = isGroup ? groupImages.length ? `group-avatar:${JSON.stringify(groupImages)}` : groupAvatar ? 'group-marker' : resource(row.querySelector('img')?.getAttribute('src')) : resource(row.querySelector('.commonIMAvataravatarContainer img,img')?.getAttribute('src'));
     const identityConflict = metadata.identityConflict || Boolean(metadata.renderedType && metadata.renderedType !== conversationType);
-    const identityKey = isGroup && metadata.identityKey && !/^(?:conversation|conversation-short|group):/.test(metadata.identityKey) ? null : metadata.identityKey;
+    const identityKey = conversationType === 'group' && metadata.identityKey && !/^(?:conversation|conversation-short|group):/.test(metadata.identityKey) ? null : metadata.identityKey;
     return ({
     index,
     displayName,
@@ -243,8 +259,9 @@ export function readFollowingDom() {
   const roots = [...document.querySelectorAll('[data-e2e="user-fans-container"],[data-e2e="following-list"],[data-e2e="follow-list"]')].filter(visible);
   const rows = roots.flatMap(root => [...root.querySelectorAll('.OlxToPIh,[data-e2e="follow-user-item"],[data-e2e="user-item"]')]).filter(visible);
   return rows.map(row => {
-    const link = row.querySelector('.Zce7SWd3 a,[data-e2e="user-name"],a[href*="/user/"]');
-    const displayName = link?.textContent.trim();
+    const label = row.querySelector('[data-e2e="user-name"],.Zce7SWd3');
+    const clean = node => node?.textContent?.replace(/\s+/g, ' ').trim();
+    const displayName = clean(label) || [...row.querySelectorAll('a[href*="/user/"]')].map(clean).find(Boolean);
     const labels = [...row.querySelectorAll('button,[data-e2e="follow-status"],[data-e2e="relationship"]')].map(e => e.textContent.trim());
     return { displayName, mutual: labels.some(label => ['相互关注', '互相关注'].includes(label)) };
   }).filter(row => row.displayName);
@@ -268,7 +285,9 @@ export function readConversationListDom() {
 export function readChatBlockers() {
   if (document.title?.trim() === '验证码中间页') return { loginRequired: false, verificationRequired: true };
   const visible = e => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e); return r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight && s.visibility !== 'hidden' && s.display !== 'none'; };
-  const labels = [...document.querySelectorAll('body *')].filter(e => !e.childElementCount && visible(e) && !e.closest('[data-e2e="im-dialog"],[data-e2e="conversation-item"]'));
+  const labels = [...document.querySelectorAll('body *')].filter(e => !e.childElementCount
+    && !e.closest('[data-e2e="im-dialog"],[data-e2e="conversation-item"]')
+    && /扫码登录|验证码登录|登录后即可|手机扫码登录|请完成下方验证|请完成验证|安全验证|拖动滑块/.test(e.textContent) && visible(e));
   return {
     loginRequired: labels.some(e => /扫码登录|验证码登录|登录后即可|手机扫码登录/.test(e.textContent)),
     verificationRequired: [...document.querySelectorAll('#captcha_container,[id^="captcha_container"],[data-e2e="captcha-container"]')].some(visible) || labels.some(e => /请完成下方验证|请完成验证|安全验证|拖动滑块/.test(e.textContent)),
@@ -291,7 +310,11 @@ export async function readConversationDom({ expectedKey, expectedType, expectedR
   };
   const resource = value => { try { return new URL(value, location.href).pathname.replace(/~[^/]*/g, '').replace(/\/[0-9]+x[0-9]+\//g, '/'); } catch { return ''; } };
   const visible = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight && s.visibility !== 'hidden' && s.display !== 'none'; };
-  const dialog = document.querySelector('[data-e2e="im-dialog"]');
+  const dialogs = [...document.querySelectorAll('[data-e2e="im-dialog"]')].filter(node => {
+    const rect = node.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== 'hidden';
+  });
+  const dialog = dialogs.length === 1 ? dialogs[0] : null;
   const headers = [...(dialog?.querySelectorAll('[class*="StackLayoutStackChatHeaderuser"],[data-e2e="chat-header"],[data-e2e="group-chat-header"]') ?? [])].filter(visible);
   const header = headers.length === 1 ? headers[0] : null;
   const root = header?.closest('[class*="StackLayoutpagespageRoot"],[data-e2e="chat-page"]');
@@ -328,8 +351,18 @@ export async function readConversationDom({ expectedKey, expectedType, expectedR
   };
   // 只读取当前可见会话头部已核实的固定 props 路径，不执行 getter 或访问消息对象。
   const keys = header ? Object.getOwnPropertyNames(header).filter(key => key.startsWith('__reactProps$')) : [];
-  const props = keys.length === 1 ? own(header, keys[0]) : null, children = own(props, 'children');
-  const conversation = own(own(Array.isArray(children) ? own(children, '0') : children, 'props'), 'conversation');
+  const headerModel = props => {
+    const children = own(props, 'children');
+    const child = own(Array.isArray(children) ? own(children, '0') : children, 'props');
+    const models = new Set();
+    for (const source of [child, props]) for (const key of ['conversation', 'conversationInfo', 'conversationData']) {
+      const value = own(source, key);
+      if (value && typeof value === 'object' && !Array.isArray(value)) models.add(value);
+    }
+    return models.size > 1 ? false : [...models][0];
+  };
+  const props = keys.length === 1 ? own(header, keys[0]) : null;
+  const conversation = headerModel(props);
   for (const [family, fields] of [['conversation', ['conversationId', 'id']], ['conversation-short', ['conversationShortId', 'shortId']], ['group', ['groupId']], ['user', ['secUid', '_toParticipantSecUserId']], ['user-id', ['userId']]]) for (const field of fields) add(family, own(conversation, field));
   for (const field of ['conversationType', 'type']) { const type = own(conversation, field); if (typeof type === 'string' && ['direct', 'single', 'personal', 'group'].includes(type.toLowerCase())) types.add(type.toLowerCase() === 'group' ? 'group' : 'direct'); }
   let profileUrl = null;
@@ -347,14 +380,14 @@ export async function readConversationDom({ expectedKey, expectedType, expectedR
   const groupPrototypeOwner = groupPrototype && conversation ? Object.getPrototypeOf(conversation) : null;
   if (groupPrototype) { add('conversation', groupPrototype.id); add('conversation-short', groupPrototype.shortId); }
   const conflictingNativeIds = ['data-conversation-id', 'data-conversation-short-id'].some(attribute => new Set([header?.getAttribute(attribute), root?.getAttribute(attribute)].filter(Boolean)).size > 1);
-  let identityConflict = Boolean(groupPrototype?.conflict) || keys.length > 1 || types.size > 1 || conflictingNativeIds || [...identities.values()].some(values => values.size !== 1);
+  let identityConflict = conversation === false || Boolean(groupPrototype?.conflict) || keys.length > 1 || types.size > 1 || conflictingNativeIds || [...identities.values()].some(values => values.size !== 1);
   const selected = [...identities].find(([family]) => ['conversation', 'conversation-short', 'group'].includes(family)) ?? [...identities].find(([family]) => family === 'user') ?? [...identities][0];
   const metadataSignature = () => JSON.stringify([['conversationId', 'id', 'conversationShortId', 'shortId', 'groupId', 'secUid', '_toParticipantSecUserId', 'userId', 'conversationType', 'type'].map(key => { const value = own(conversation, key); return typeof value === 'string' || Number.isSafeInteger(value) ? String(value) : null; }), conversationType === 'group' ? groupPrototypeIdentity(conversation).signature : null, ['conversationId','id'].map(key=>{const d=conversation&&Object.getPrototypeOf(conversation)&&Object.getOwnPropertyDescriptor(Object.getPrototypeOf(conversation),key);return !d?null:!Object.hasOwn(d,'value')?['accessor']:['data',typeof d.value,typeof d.value==='string'?d.value:null];})]);
   const domMetadataSignature = () => JSON.stringify([header, root].map(element => element ? ['data-e2e', 'data-conversation-id', 'data-conversation-short-id', 'data-conversation-type', 'data-is-group'].map(key => element.getAttribute(key)) : null).concat(Boolean(header?.querySelector('[class*="GroupAvatar"],[data-e2e="group-avatar"]'))));
   const initialMetadata = metadataSignature(), initialDomMetadata = domMetadataSignature();
   const fingerprint = selected && !identityConflict ? await digest([...selected[1]][0]) : null;
   const currentProps = keys.length === 1 ? own(header, keys[0]) : null;
-  const currentChildren = own(currentProps, 'children'), currentConversation = own(own(Array.isArray(currentChildren) ? own(currentChildren, '0') : currentChildren, 'props'), 'conversation');
+  const currentConversation = headerModel(currentProps);
   const currentHeaders = [...document.querySelectorAll('[data-e2e="im-dialog"] [class*="StackLayoutStackChatHeaderuser"],[data-e2e="im-dialog"] [data-e2e="chat-header"],[data-e2e="im-dialog"] [data-e2e="group-chat-header"]')].filter(visible);
   if (!header?.isConnected || currentHeaders.length !== 1 || currentHeaders[0] !== header || currentProps !== props || currentConversation !== conversation || groupPrototype && conversation && Object.getPrototypeOf(conversation) !== groupPrototypeOwner || metadataSignature() !== initialMetadata || domMetadataSignature() !== initialDomMetadata) identityConflict = true;
   const identityKey = fingerprint && (conversationType !== 'group' || ['conversation', 'conversation-short', 'group'].includes(selected[0])) ? `${selected[0]}:${fingerprint}` : null;
@@ -434,7 +467,8 @@ export async function readConversationDom({ expectedKey, expectedType, expectedR
     const reference = quoted.length ? { text: quoted.map(element => readableText(element)).join('\n').slice(0, 1200), scope: 'visible-quoted-message', contentStatus: 'preview-only' } : null;
     const textNode = ownNode('[class*="MessageItemTextcontainer"],[data-e2e="message-text"]');
     const emoji = ownNode('[class*="MessageItemEmojiemojiBox"],[data-e2e="message-emoji"],[data-e2e="message-sticker"],[class*="MessageItemSticker"]');
-    const share = ownNode('[class*="MessageItemShareAwemecontainer"],[data-e2e="shared-video-card"]');
+    const shares = ownNodes('[class*="MessageItemShareAwemecontainer"],[data-e2e="shared-video-card"]');
+    const share = shares[0];
     const image = !emoji && !share ? ownNode('[class*="MessageItemImagecontainer"],[class*="MessageItemImageimageBox"],[class*="MessageItemImageImageBox"],[data-e2e="message-image"]') : null;
     const voice = !emoji && !share && !image ? ownNode('[class*="MessageItemAudio"],[class*="MessageItemVoice"],[data-e2e="message-voice"],[data-e2e="message-audio"]') : null;
     const inlineEmoji = textNode ? [...textNode.querySelectorAll('[class*="TextMessageTextemoji"] img,[data-e2e="inline-emoji"] img,img[data-e2e="inline-emoji"]')] : [];
@@ -471,7 +505,7 @@ export async function readConversationDom({ expectedKey, expectedType, expectedR
       const stableMessage = box.getAttribute('data-message-id') || box.getAttribute('data-msg-id') || node.getAttribute('data-message-id') || (typeof stableServerId === 'string' && /^[1-9]\d{0,63}$/.test(stableServerId) ? stableServerId : null);
       const trustedNativeId = typeof stableMessage === 'string' && stableMessage.length > 0 && stableMessage.length <= 500 && stableMessage.trim() === stableMessage && !/[\u0000-\u001f\u007f]/.test(stableMessage) ? nativeItemId : null;
       const domId = domIds.size === 1 ? [...domIds][0] : null;
-      const cardIdentityConflict = invalidLink || invalidNative || domIds.size > 1 || node.querySelectorAll('[class*="MessageItemShareAwemecontainer"],[data-e2e="shared-video-card"]').length !== 1 || Boolean(nativeItemId && domId && nativeItemId !== domId);
+      const cardIdentityConflict = invalidLink || invalidNative || domIds.size > 1 || shares.length !== 1 || Boolean(nativeItemId && domId && nativeItemId !== domId);
       if (!cardIdentityConflict) {
         videoId = trustedNativeId || domId;
         if (videoId) { url = 'https://www.douyin.com/video/' + videoId; publicUrlSource = trustedNativeId ? domId ? 'dom-link-and-rendered-item-id' : 'rendered-message-item-id' : 'dom-link'; }
@@ -671,8 +705,18 @@ export async function readChatIdentityDom() {
   };
   // 只读取当前可见会话头部已核实的固定 props 路径，不执行 getter 或访问消息对象。
   const keys = header ? Object.getOwnPropertyNames(header).filter(key => key.startsWith('__reactProps$')) : [];
-  const props = keys.length === 1 ? own(header, keys[0]) : null, children = own(props, 'children');
-  const conversation = own(own(Array.isArray(children) ? own(children, '0') : children, 'props'), 'conversation');
+  const headerModel = props => {
+    const children = own(props, 'children');
+    const child = own(Array.isArray(children) ? own(children, '0') : children, 'props');
+    const models = new Set();
+    for (const source of [child, props]) for (const key of ['conversation', 'conversationInfo', 'conversationData']) {
+      const value = own(source, key);
+      if (value && typeof value === 'object' && !Array.isArray(value)) models.add(value);
+    }
+    return models.size > 1 ? false : [...models][0];
+  };
+  const props = keys.length === 1 ? own(header, keys[0]) : null;
+  const conversation = headerModel(props);
   for (const [family, fields] of [['conversation', ['conversationId', 'id']], ['conversation-short', ['conversationShortId', 'shortId']], ['group', ['groupId']], ['user', ['secUid', '_toParticipantSecUserId']], ['user-id', ['userId']]]) for (const field of fields) add(family, own(conversation, field));
   for (const field of ['conversationType', 'type']) { const type = own(conversation, field); if (typeof type === 'string' && ['direct', 'single', 'personal', 'group'].includes(type.toLowerCase())) types.add(type.toLowerCase() === 'group' ? 'group' : 'direct'); }
   let profileUrl = null;
@@ -691,14 +735,14 @@ export async function readChatIdentityDom() {
   const groupPrototypeOwner = groupPrototype && conversation ? Object.getPrototypeOf(conversation) : null;
   if (groupPrototype) { add('conversation', groupPrototype.id); add('conversation-short', groupPrototype.shortId); }
   const conflictingNativeIds = ['data-conversation-id', 'data-conversation-short-id'].some(attribute => new Set([header?.getAttribute(attribute), root?.getAttribute(attribute)].filter(Boolean)).size > 1);
-  let identityConflict = Boolean(groupPrototype?.conflict) || keys.length > 1 || types.size > 1 || conflictingNativeIds || [...identities.values()].some(values => values.size !== 1);
+  let identityConflict = conversation === false || Boolean(groupPrototype?.conflict) || keys.length > 1 || types.size > 1 || conflictingNativeIds || [...identities.values()].some(values => values.size !== 1);
   const selected = [...identities].find(([family]) => ['conversation', 'conversation-short', 'group'].includes(family)) ?? [...identities].find(([family]) => family === 'user') ?? [...identities][0];
   const metadataSignature = () => JSON.stringify([['conversationId', 'id', 'conversationShortId', 'shortId', 'groupId', 'secUid', '_toParticipantSecUserId', 'userId', 'conversationType', 'type'].map(key => { const value = own(conversation, key); return typeof value === 'string' || Number.isSafeInteger(value) ? String(value) : null; }), conversationType === 'group' ? groupPrototypeIdentity(conversation).signature : null]);
   const domMetadataSignature = () => JSON.stringify([header, root].map(element => element ? ['data-e2e', 'data-conversation-id', 'data-conversation-short-id', 'data-conversation-type', 'data-is-group'].map(key => element.getAttribute(key)) : null).concat(Boolean(header?.querySelector('[class*="GroupAvatar"],[data-e2e="group-avatar"]'))));
   const initialMetadata = metadataSignature(), initialDomMetadata = domMetadataSignature();
   const fingerprint = selected && !identityConflict ? await digest([...selected[1]][0]) : null;
   const currentProps = keys.length === 1 ? own(header, keys[0]) : null;
-  const currentChildren = own(currentProps, 'children'), currentConversation = own(own(Array.isArray(currentChildren) ? own(currentChildren, '0') : currentChildren, 'props'), 'conversation');
+  const currentConversation = headerModel(currentProps);
   const currentHeaders = [...document.querySelectorAll('[data-e2e="im-dialog"] [class*="StackLayoutStackChatHeaderuser"],[data-e2e="im-dialog"] [data-e2e="chat-header"],[data-e2e="im-dialog"] [data-e2e="group-chat-header"]')].filter(visible);
   if (!header?.isConnected || currentHeaders.length !== 1 || currentHeaders[0] !== header || currentProps !== props || currentConversation !== conversation || groupPrototype && conversation && Object.getPrototypeOf(conversation) !== groupPrototypeOwner || metadataSignature() !== initialMetadata || domMetadataSignature() !== initialDomMetadata) identityConflict = true;
   const identityKey = fingerprint && (conversationType !== 'group' || ['conversation', 'conversation-short', 'group'].includes(selected[0])) ? `${selected[0]}:${fingerprint}` : null;
@@ -743,64 +787,89 @@ export class ChatBrowser {
     } catch { return true; }
     finally { await session?.detach().catch(() => {}); }
   }
-  async subscribeIncoming(callback, { recipientIds = [], signal } = {}) {
+  async bindIncomingPage(page) {
+    if (this.incomingPages.has(page)) return;
+    await page.exposeBinding(this.incomingBinding, (source, id, recipientId) => {
+      if (source.page === page && typeof id === 'string') this.incomingHandlers.get(id)?.notify(page, recipientId);
+    });
+    this.incomingPages.add(page);
+  }
+  async subscribeIncoming(callback, { recipientIds = [], signal, assertOwner } = {}) {
     if (typeof callback !== 'function' || !Array.isArray(recipientIds) || recipientIds.length < 1 || recipientIds.some(id => typeof id !== 'string' || !/^conv:[a-f0-9]{64}$/.test(id))) throw new TypeError('消息唤醒需要已许可会话列表和回调。');
     stop(signal);
     const token = randomUUID(); let page, active = true;
+    const detach = async page => {
+      if (page && !page.isClosed()) await page.evaluate(current => { const entry = window.__deepseekIncomingObservers?.[current]; entry?.observer.disconnect(); clearTimeout(entry?.timer); if (window.__deepseekIncomingObservers) delete window.__deepseekIncomingObservers[current]; }, token).catch(() => {});
+    };
     const cleanup = async () => {
       if (!active) return; active = false;
       signal?.removeEventListener('abort', aborted);
       this.incomingHandlers.delete(token); this.incomingCleanup.delete(cleanup);
-      if (page && !page.isClosed()) await page.evaluate(current => { const entry = window.__deepseekIncomingObservers?.[current]; entry?.observer.disconnect(); clearTimeout(entry?.timer); if (window.__deepseekIncomingObservers) delete window.__deepseekIncomingObservers[current]; }, token).catch(() => {});
+      await detach(page);
     };
     const aborted = () => { void cleanup(); };
     this.incomingCleanup.add(cleanup);
     const recipients = new Set(recipientIds);
-    this.incomingHandlers.set(token, recipientId => { if (active && !signal?.aborted && recipients.has(recipientId)) { try { Promise.resolve(callback({ type: 'wake', recipientId })).catch(() => {}); } catch {} } });
-    try {
-      await this.withPage(async current => {
-        page = current;
-        const flags = await this.dialog(page, signal);
-        if (flags.blocked) throw new Error('消息通知需要本人先完成登录或验证。');
-        if (!this.incomingPages.has(page)) {
-          await page.exposeBinding(this.incomingBinding, (source, id, recipientId) => { if (source.page === page && typeof id === 'string') this.incomingHandlers.get(id)?.(recipientId); });
-          this.incomingPages.add(page);
-        }
-        await page.evaluate(({ currentToken, binding, allowedIds }) => {
-          const entries = window.__deepseekIncomingObservers ??= Object.create(null);
-          const entry = { observer: null, timer: null }, allowed = new Set(allowedIds), previous = new Map();
-          const unreadCounts = () => {
-            const counts = new Map();
-            for (const row of document.querySelectorAll('[data-e2e="im-dialog"] [data-e2e="conversation-item"][data-deepseek-chat-id]')) {
-              const id = row.getAttribute('data-deepseek-chat-id'); if (!allowed.has(id)) continue;
-              let count = 0;
-              for (const badge of row.querySelectorAll('[class*="unread"],[class*="Unread"],[data-e2e="unread-count"]')) {
-                const style = getComputedStyle(badge); if (style.display === 'none' || style.visibility === 'hidden') continue;
-                const numericBadge = badge.matches('[data-e2e="unread-count"],[class*="unread-count"],[class*="unreadCount"],[class*="UnreadCount"],[class*="unreadBadge"],[class*="UnreadBadge"]');
-                const raw = badge.getAttribute('data-unread-count') || badge.getAttribute('data-count') || badge.getAttribute('aria-label') || (numericBadge ? badge.textContent : '') || '';
-                const match = /^\s*(\d+)\+?(?:\s*条未读(?:消息)?)?\s*$/.exec(raw);
-                count = Math.max(count, match ? Number(match[1]) : 1);
-              }
-              if (row.getAttribute('data-unread') === 'true') count = Math.max(count, 1);
-              counts.set(id, count);
+    const notify = (source, recipientId) => {
+      if (source !== page || !active || signal?.aborted || !recipients.has(recipientId)) return;
+      try { Promise.resolve(callback({ type: 'wake', recipientId })).catch(() => {}); } catch {}
+    };
+    const install = async current => {
+      if (!active) return;
+      const flags = await this.dialog(current, signal);
+      if (flags.blocked) throw new Error('消息通知需要本人先完成登录或验证。');
+      if (page !== current) await detach(page);
+      page = current;
+      await this.bindIncomingPage(current);
+      if (!active || signal?.aborted) return;
+      const takeover = typeof assertOwner === 'function';
+      if (takeover && assertOwner() !== true) throw new Error('回复服务已切换，保留原消息监听。');
+      await page.evaluate(({ currentToken, binding, allowedIds, takeover }) => {
+        const entries = window.__deepseekIncomingObservers ??= Object.create(null);
+        if (entries[currentToken]) return;
+        const entry = { observer: null, timer: null }, allowed = new Set(allowedIds), previous = new Map();
+        const unreadCounts = () => {
+          const counts = new Map();
+          for (const row of document.querySelectorAll('[data-e2e="im-dialog"] [data-e2e="conversation-item"][data-deepseek-chat-id]')) {
+            const id = row.getAttribute('data-deepseek-chat-id'); if (!allowed.has(id)) continue;
+            let count = 0;
+            for (const badge of row.querySelectorAll('[class*="unread"],[class*="Unread"],[data-e2e="unread-count"]')) {
+              const style = getComputedStyle(badge); if (style.display === 'none' || style.visibility === 'hidden') continue;
+              const numericBadge = badge.matches('[data-e2e="unread-count"],[class*="unread-count"],[class*="unreadCount"],[class*="UnreadCount"],[class*="unreadBadge"],[class*="UnreadBadge"]');
+              const raw = badge.getAttribute('data-unread-count') || badge.getAttribute('data-count') || badge.getAttribute('aria-label') || (numericBadge ? badge.textContent : '') || '';
+              const match = /^\s*(\d+)\+?(?:\s*条未读(?:消息)?)?\s*$/.exec(raw);
+              count = Math.max(count, match ? Number(match[1]) : 1);
             }
-            return counts;
-          };
-          const check = notify => {
-            for (const [id, count] of unreadCounts()) { if (notify && previous.has(id) && count > previous.get(id) && entries[currentToken]) void window[binding]?.(currentToken, id).catch(() => {}); previous.set(id, count); }
-          };
-          check(false);
-          entry.observer = new MutationObserver(records => {
-            const relevant = records.some(record => { const element = record.target instanceof Element ? record.target : record.target?.parentElement; return element?.closest('[data-e2e="im-dialog"]') || record.type === 'childList' && [...record.addedNodes, ...record.removedNodes].some(node => node instanceof Element && (node.matches('[data-e2e="im-dialog"]') || node.querySelector('[data-e2e="im-dialog"]'))); });
-            if (!relevant) return;
-            clearTimeout(entry.timer);
-            entry.timer = setTimeout(() => check(true), 200);
-          });
-          // 只比较许可行的未读标记；选中样式、正文和输入框变化不会触发轮询。
-          entry.observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'data-unread', 'data-unread-count', 'data-count', 'data-deepseek-chat-id', 'aria-label'] });
-          entries[currentToken] = entry;
-        }, { currentToken: token, binding: this.incomingBinding, allowedIds: recipientIds });
-      }, { signal });
+            if (row.getAttribute('data-unread') === 'true') count = Math.max(count, 1);
+            counts.set(id, count);
+          }
+          return counts;
+        };
+        const check = notify => {
+          for (const [id, count] of unreadCounts()) { if (notify && previous.has(id) && count > previous.get(id) && entries[currentToken]) void window[binding]?.(currentToken, id).catch(() => {}); previous.set(id, count); }
+        };
+        check(false);
+        entry.observer = new MutationObserver(records => {
+          const relevant = records.some(record => { const element = record.target instanceof Element ? record.target : record.target?.parentElement; return element?.closest('[data-e2e="im-dialog"]') || record.type === 'childList' && [...record.addedNodes, ...record.removedNodes].some(node => node instanceof Element && (node.matches('[data-e2e="im-dialog"]') || node.querySelector('[data-e2e="im-dialog"]'))); });
+          if (!relevant || entry.timer !== null) return;
+          entry.timer = setTimeout(() => { entry.timer = null; check(true); }, 200);
+        });
+        // 只比较许可行的未读标记；选中样式、正文和输入框变化不会触发轮询。
+        entry.observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'data-unread', 'data-unread-count', 'data-count', 'data-deepseek-chat-id', 'aria-label'] });
+        entries[currentToken] = entry;
+        // 原页面可能比回复进程活得久。新监听安装成功后才撤下旧订阅。
+        if (takeover) for (const [id, prior] of Object.entries(entries)) {
+          if (id === currentToken || !(prior?.observer instanceof MutationObserver)) continue;
+          prior.observer.disconnect();
+          clearTimeout(prior.timer);
+          delete entries[id];
+        }
+      }, { currentToken: token, binding: this.incomingBinding, allowedIds: recipientIds, takeover });
+      if (!active || signal?.aborted) await detach(current);
+    };
+    this.incomingHandlers.set(token, { notify, install, onPage: current => current === page });
+    try {
+      await this.withPage(install, { signal });
       signal?.addEventListener('abort', aborted, { once: true });
       if (signal?.aborted) await cleanup();
       return cleanup;
@@ -814,7 +883,9 @@ export class ChatBrowser {
     };
     const initial = await status();
     if (initial.blocked) return initial;
-    const dialog = page.locator('[data-e2e="im-dialog"]');
+    const dialog = page.locator('[data-e2e="im-dialog"]').filter({ visible: true });
+    const ambiguous = () => Object.assign(new Error('同时打开了多个消息面板，请保留一个后重试。'), { code: 'CHAT_PAGE_NOT_OPEN' });
+    if (await dialog.count() > 1) throw ambiguous();
     if (!open && !await dialog.isVisible().catch(() => false)) throw Object.assign(new Error('消息页未打开，未在后台打开消息面板。'), { code: 'CHAT_PAGE_NOT_OPEN' });
     const discardPreview = await this.controller.executionMode?.() === 'background';
     await page.evaluate(discardPreview => {
@@ -833,7 +904,7 @@ export class ChatBrowser {
     }, discardPreview);
     if (!await dialog.isVisible().catch(() => false)) {
       if (!open) throw Object.assign(new Error('消息页未打开，未在后台打开消息面板。'), { code: 'CHAT_PAGE_NOT_OPEN' });
-      const entry = page.locator('[data-e2e="im-entry"]');
+      const entry = page.locator('[data-e2e="im-entry"]').filter({ visible: true });
       let entryReady = false;
       try {
         await entry.waitFor({ state: 'visible', timeout: 20_000 });
@@ -841,13 +912,16 @@ export class ChatBrowser {
         const latest = await status();
         if (latest.blocked) return latest;
         stop(signal);
-        await this.clickNavigation(page, entry, signal);
-        await dialog.waitFor({ state: 'visible' });
+        if (await dialog.count() > 1) throw ambiguous();
+        if (!await dialog.isVisible()) await this.clickNavigation(page, entry, signal);
+        await dialog.waitFor({ state: 'visible', timeout: 4500 });
       } catch (error) {
         stop(signal);
         const latest = await status().catch(() => null);
         if (latest?.blocked) return latest;
+        if (await dialog.count() > 1) throw ambiguous();
         if (!entryReady) throw new Error('没有找到抖音消息入口。', { cause: error });
+        if (error.name === 'TimeoutError') throw Object.assign(new Error('消息面板仍未展开，请在专用浏览器打开「消息」后重试。', { cause: error }), { code: 'CHAT_PAGE_NOT_OPEN' });
         throw error;
       }
     }
@@ -878,12 +952,28 @@ export class ChatBrowser {
       if (flags.loginRequired || flags.verificationRequired) { this.relationshipDiscovery = { status: 'blocked', code: 'FOLLOWING_REQUIRES_USER', reason: '关注关系核对需要本人完成登录或验证。' }; return; }
       const follow = page.locator('[data-e2e="user-info-follow"]').filter({ visible: true });
       if (await follow.count() !== 1) return;
+      const panel = page.locator('[data-e2e="user-fans-container"],[data-e2e="following-list"],[data-e2e="follow-list"]').filter({ visible: true }).first();
       for (let attempt = 0; attempt < 2; attempt += 1) {
         stop(signal);
         await follow.click({ timeout: 1800 });
-        await page.waitForFunction(() => [...document.querySelectorAll('[data-e2e="user-fans-container"],[data-e2e="following-list"],[data-e2e="follow-list"]')].some(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }), undefined, { timeout: 1800 }).catch(() => {});
-        const rows = await page.evaluate(readFollowingDom);
-        if (rows.length) { this.following = rows; this.relationshipDiscovery = { status: 'verified', code: 'FOLLOWING_LIST_READ', reason: '已读取当前页面提供的关注列表，逐联系人核对关系。' }; break; }
+        await panel.waitFor({ state: 'visible', timeout: 1800 }).catch(() => {});
+        stop(signal);
+        if (!await panel.isVisible()) continue;
+        const deadline = Date.now() + 2400;
+        let previous = '', stableSince = 0;
+        while (Date.now() < deadline) {
+          stop(signal);
+          const rows = await page.evaluate(readFollowingDom);
+          const key = JSON.stringify(rows);
+          if (key !== previous) { previous = key; stableSince = Date.now(); }
+          if (rows.length && Date.now() - stableSince >= 300) {
+            this.following = rows;
+            this.relationshipDiscovery = { status: 'verified', code: 'FOLLOWING_LIST_READ', reason: '已读取当前页面提供的关注列表，逐联系人核对关系。' };
+            return;
+          }
+          await page.waitForTimeout(120);
+        }
+        break;
       }
     } catch (error) {
       stop(signal);
@@ -905,7 +995,7 @@ export class ChatBrowser {
     }
   }
   async ensureChatPage(page, signal) {
-    const dialog = page.locator('[data-e2e="im-dialog"]').first();
+    const dialog = page.locator('[data-e2e="im-dialog"]').filter({ visible: true });
     if (await dialog.isVisible().catch(() => false)) return;
     const now = Date.now();
     if (this.chatPageAttemptAt && now - this.chatPageAttemptAt < 10000) return;
@@ -928,15 +1018,15 @@ export class ChatBrowser {
     if (ensurePage) await this.ensureChatPage(page, signal);
     const flags = preparedDialog ?? await this.dialog(page, signal, { open: ensurePage });
     if (flags.blocked) return { ...flags, contacts: [] };
-    if (!await page.locator('[data-e2e="im-dialog"]').first().isVisible().catch(() => false)) {
+    if (!await page.locator('[data-e2e="im-dialog"]').filter({ visible: true }).isVisible().catch(() => false)) {
       if (!ensurePage) throw Object.assign(new Error('消息页未打开，未读取私信。'), { code: 'CHAT_PAGE_NOT_OPEN' });
       throw new Error('专用浏览器消息页未打开，请点“打开抖音”进入消息页后重试。');
     }
-    await page.locator('[data-e2e="im-dialog"] [data-e2e="conversation-item"]').first().waitFor({ state: 'attached', timeout: 5000 }).catch(() => {});
+    await page.locator('[data-e2e="im-dialog"]:visible [data-e2e="conversation-item"]').first().waitFor({ state: 'attached', timeout: 5000 }).catch(() => {});
     const collected = new Map(), started = Date.now(); let visibleRows = [], scannedToEnd = false, reason = '', found = false;
     const capture = async () => {
       stop(signal); const rows = await page.evaluate(readContactDom), ids = rows.map(contactOpaqueId);
-      if (new Set(ids).size !== ids.length || rows.some(row => !row.displayName || (!row.nativeId && !row.avatar))) throw new Error('联系人身份不完整或存在歧义，已停止读取会话。');
+      if (new Set(ids).size !== ids.length || rows.some(row => !row.displayName || (!contactIdentityKey(row) && !row.avatar))) throw new Error('联系人身份不完整或存在歧义，已停止读取会话。');
       for (let index = 0; index < rows.length; index++) {
         const row = rows[index], id = ids[index], previous = collected.get(id);
         if (previous && JSON.stringify([previous.nativeId, previous.identityKey, previous.isGroup, previous.conversationType, previous.identityConflict]) !== JSON.stringify([row.nativeId, row.identityKey, row.isGroup, row.conversationType, row.identityConflict])) throw new Error('读取列表期间会话身份发生变化，未合并不一致的名单。');
@@ -984,7 +1074,13 @@ export class ChatBrowser {
       }
     }
     const markVisibleRows = () => page.evaluate(mapping => {
-      const nodes = [...document.querySelectorAll('[data-e2e="im-dialog"] [data-e2e="conversation-item"]')];
+      const dialogs = [...document.querySelectorAll('[data-e2e="im-dialog"]')].filter(node => {
+        const rect = node.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== 'hidden';
+      });
+      const dialog = dialogs.length === 1 ? dialogs[0] : null;
+      if (!dialog) return false;
+      const nodes = [...dialog.querySelectorAll('[data-e2e="conversation-item"]')];
       if (nodes.length !== mapping.length) return false;
       for (const [index, expected] of mapping.entries()) {
         const element = nodes[index], name = element.querySelector('.conversationConversationItemtitle,[data-e2e="conversation-name"]')?.textContent.replace(/\s+/g, ' ').trim();
@@ -1049,17 +1145,19 @@ export class ChatBrowser {
       const { name, verificationInterstitial } = await page.evaluate(() => ({
         name: window.name, verificationInterstitial: document.title?.trim() === '验证码中间页',
       }));
-      if (foreground && !/^deepseek-douyin-(?:launcher|api|dsh)$/.test(name)) throw foregroundError();
+      const ownChat = browserPageAliases('api-chat').includes(name);
+      const managed = name === 'deepseek-douyin-launcher' || browserPageAliases('api').includes(name) || ownChat;
+      if (foreground && !managed) throw foregroundError();
       if (address === 'about:blank') {
         const idleWatch = /^deepseek-douyin-(?:api|dsh)$/.test(name)
           && await page.evaluate(() => !document.body?.hasChildNodes());
         if (name && !idleWatch) throw Object.assign(new Error('具名受管页面停留在空白页，未自动导航或创建回复页。'), { code: 'CHAT_PAGE_LEFT_DOUYIN' });
         continue;
       }
-      if (!verificationInterstitial && !/^deepseek-douyin-(?:launcher|api|dsh|api-chat|dsh-chat)$/.test(name)) continue;
+      if (!verificationInterstitial && !managed) continue;
       const flags = await page.evaluate(readChatBlockers);
       if (verificationInterstitial || flags.blocked || flags.loginRequired || flags.verificationRequired) throw Object.assign(new Error('专用浏览器需要登录或验证，未自动准备回复通道。'), { code: 'CHAT_LOGIN_REQUIRED', needsUserAction: true });
-      if (name.endsWith('-chat') && await page.evaluate(formatting => {
+      if (ownChat && await page.evaluate(formatting => {
         const pattern = new RegExp(formatting, 'g');
         const editors = document.querySelectorAll('[data-e2e="im-dialog"] [data-e2e="msg-input"] [contenteditable="true"],[data-e2e="im-dialog"] [data-e2e="msg-input"] textarea,[data-e2e="im-dialog"] [data-e2e="msg-input"] input');
         return Array.from(editors).some(element => {
@@ -1076,11 +1174,18 @@ export class ChatBrowser {
     let page;
     try { page = await this.withPage(async current => current, { signal, launch: !automatic, create: false, ...(automatic ? { authorizePrepare } : {}) }); }
     catch (error) { if (!['CHAT_PAGE_NOT_OPEN', 'CHAT_PAGE_LEFT_DOUYIN'].includes(error.code)) throw error; }
-    if (page && await this.isForeground(page)) throw Object.assign(new Error('专用浏览器在前台，未准备回复通道。'), { code: 'CHAT_FOREGROUND' });
     return this.withPage(async current => {
       if (automatic) await this.assertAutomaticPrepareSafe(signal, authorizePrepare, allowForegroundBrowsing);
-      if (await this.isForeground(current)) throw Object.assign(new Error('专用浏览器在前台，未准备回复通道。'), { code: 'CHAT_FOREGROUND' });
-      const flags = await this.dialog(current, signal, { open: true });
+      const foreground = await this.isForeground(current);
+      let flags;
+      if (foreground) {
+        if (current !== page || automatic && !allowForegroundBrowsing || !await current.locator('[data-e2e="im-dialog"]').filter({ visible: true }).isVisible().catch(() => false)) {
+          throw Object.assign(new Error('专用浏览器在前台，未打开或切换消息面板。'), { code: 'CHAT_FOREGROUND' });
+        }
+        flags = await current.evaluate(readChatBlockers);
+      } else {
+        flags = await this.dialog(current, signal, { open: true });
+      }
       if (flags.blocked || flags.loginRequired || flags.verificationRequired) return { prepared: false, blocked: flags.blocked === true, loginRequired: flags.loginRequired === true, verificationRequired: flags.verificationRequired === true };
       const list = await this.contactList(current, signal, { preparedDialog: flags });
       return { prepared: true, count: Array.isArray(list.contacts) ? list.contacts.length : 0 };
@@ -1109,12 +1214,18 @@ export class ChatBrowser {
   unreadCounts(recipientIds, { signal } = {}) {
     if (!Array.isArray(recipientIds) || recipientIds.some(id => typeof id !== 'string')) return Promise.reject(new TypeError('需要许可会话列表。'));
     return this.withPage(async page => {
-      return page.evaluate(ids => {
-        const dialog = document.querySelector('[data-e2e="im-dialog"]');
+      const tokens = [...this.incomingHandlers.keys()];
+      const result = await page.evaluate(({ids, tokens}) => {
+        const dialogs = [...document.querySelectorAll('[data-e2e="im-dialog"]')].filter(node => {
+          const rect = node.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== 'hidden';
+        });
+        const dialog = dialogs.length === 1 ? dialogs[0] : null;
         const counts = {};
         if (!dialog) return { available: false, rows: 0, counts };
         const rows = [...dialog.querySelectorAll('[data-e2e="conversation-item"][data-deepseek-chat-id]')];
-        if (!rows.length) return { available: false, rows: 0, counts };
+        const missing = tokens.filter(token => !window.__deepseekIncomingObservers?.[token]);
+        if (!rows.length) return { available: false, rows: 0, counts, missing };
         const allowed = new Set(ids);
         for (const row of rows) {
           const id = row.getAttribute('data-deepseek-chat-id');
@@ -1131,8 +1242,31 @@ export class ChatBrowser {
           if (row.getAttribute('data-unread') === 'true') count = Math.max(count, 1);
           counts[id] = count;
         }
-        return { available: true, rows: rows.length, counts };
-      }, recipientIds);
+        // 当前打开的会话可能没有未读角标。只用新节点唤醒，正文和身份仍由 readConversation 核对。
+        const active = [...dialog.querySelectorAll('[data-deepseek-active-id]')].filter(node =>
+          node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden');
+        const id = active.length === 1 && active[0].getAttribute('data-deepseek-active-id');
+        if (allowed.has(id)) {
+          const root = active[0].closest('[class*="StackLayoutpagespageRoot"],[data-e2e="chat-page"]');
+          const selector = '[data-e2e="msg-item-content"],[data-e2e="message-content"],[data-testid="message-content"]';
+          const nodes = root?.querySelectorAll(selector);
+          const unmarked = node => node && !node.hasAttribute('data-deepseek-message-id') && !node.parentElement?.closest(selector);
+          if (nodes?.length && (unmarked(nodes[0]) || unmarked(nodes[nodes.length - 1])))
+            return { available: true, rows: rows.length, counts, missing, activeChanged: id };
+        }
+        const observingAll = tokens.length > 0 && !missing.length && ids.length > 0 && ids.every(key =>
+          counts[key] === 0 && rows.filter(row => row.getAttribute('data-deepseek-chat-id') === key).length === 1);
+        return { available: true, rows: rows.length, counts, missing, ...(observingAll ? { observingAll } : {}) };
+      }, {ids: recipientIds, tokens});
+      const {missing, ...hints} = result;
+      if (missing) for (const token of tokens) {
+        const handler = this.incomingHandlers.get(token);
+        if (handler && (!handler.onPage(page) || missing.includes(token))) {
+          // 页面刷新后原监听已失效。恢复失败时仍返回本次未读数。
+          await handler.install(page).catch(() => stop(signal));
+        }
+      }
+      return hints;
     }, { signal });
   }
   async receivesPointer(locator) {
@@ -1210,15 +1344,34 @@ export class ChatBrowser {
     stop(signal);
     const blockers=await page.evaluate(readChatBlockers);
     if(blockers.loginRequired||blockers.verificationRequired)return false;
-    const back=page.locator('[data-e2e="im-dialog"] [data-stack-layer="chat"] .StackLayoutStackTitleBarbackBtn');
+    const back=page.locator('[data-e2e="im-dialog"]:visible [data-stack-layer="chat"] .StackLayoutStackTitleBarbackBtn');
     const candidates=[];
     for(let index=0;index<await back.count();index++)if(await this.receivesPointer(back.nth(index)))candidates.push(index);
     if(candidates.length!==1)return false;
     stop(signal);await this.clickNavigation(page,back.nth(candidates[0]),signal);
-    const rows=page.locator('[data-e2e="im-dialog"] [data-e2e="conversation-item"]');
+    const rows=page.locator('[data-e2e="im-dialog"]:visible [data-e2e="conversation-item"]');
+    let offset = null;
     for(let attempt=0;attempt<25;attempt++){
       stop(signal);
-      for(let index=0;index<await rows.count();index++)if(await this.receivesPointer(rows.nth(index)))return true;
+      const count = await rows.count();
+      for(let index=0;index<count;index++)if(await this.receivesPointer(rows.nth(index)))return true;
+      // 返回动作已确认，但双栏有时只滚动了一半。只修复停住的列表，不代点会话。
+      if (count && (attempt === 4 || attempt === 8)) {
+        const flags = await page.evaluate(readChatBlockers);
+        if (flags.verificationRequired || flags.loginRequired) return false;
+        stop(signal);
+        offset = await rows.first().evaluate((row, previous) => {
+          const list = row.closest('[data-stack-layer="list"]'), stack = list?.parentElement;
+          if (!stack || stack.children.length !== 2 || stack.firstElementChild !== list
+            || !stack.lastElementChild.matches('[data-stack-layer="chat"]')
+            || getComputedStyle(stack).overflowX !== 'hidden') return null;
+          const width = stack.clientWidth, left = stack.scrollLeft;
+          if (!width || Math.abs(stack.scrollWidth - 2 * width) > 1 || Math.abs(list.offsetWidth - width) > 1
+            || Math.abs(stack.lastElementChild.offsetWidth - width) > 1 || left <= 1 || left >= width - 1) return null;
+          if (previous === left) stack.scrollTo({left:0,behavior:'instant'});
+          return left;
+        }, offset, {timeout:350}).catch(()=>null);
+      }
       await page.waitForTimeout(100);
     }
     throw Object.assign(new Error('会话列表仍在切换，等待下一次可靠检查。'),{code:'CHAT_SNAPSHOT_CHANGED'});
@@ -1333,10 +1486,10 @@ export class ChatBrowser {
     while(this.mediaResources.size>128)this.mediaResources.delete(this.mediaResources.keys().next().value);
     const identified = this.identities.identify(recipientId, rows);
     return identified.map(row => row.media?.type === 'shared-work' ? { ...row, media: { ...row.media,
-      safeOpenSelector: `[data-deepseek-message-id="${row.id}"] .MessageItemShareAwemecontainer` } } : row);
+      safeOpenSelector: attachmentSelector(row.id, sharedCard) } } : row);
   }
-  async markMessages(page, messages) {
-    const marked = await page.evaluate(mapping => {
+  async markMessages(page, messages, recipientId) {
+    const marked = await page.evaluate(({mapping, recipientId}) => {
       const visible = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight && s.visibility !== 'hidden' && s.display !== 'none'; };
       const header = [...document.querySelectorAll('[data-e2e="im-dialog"] [class*="StackLayoutStackChatHeaderuser"],[data-e2e="im-dialog"] [data-e2e="chat-header"],[data-e2e="im-dialog"] [data-e2e="group-chat-header"]')].filter(visible);
       const root = header.length === 1 ? header[0].closest('[class*="StackLayoutpagespageRoot"],[data-e2e="chat-page"]') : null;
@@ -1347,8 +1500,9 @@ export class ChatBrowser {
       for (const item of mapping) {
         nodes[item.domPosition].setAttribute('data-deepseek-message-id', item.id);
       }
+      if (recipientId && root) header[0].setAttribute('data-deepseek-active-id', recipientId);
       return true;
-    }, messages.map((message, index) => ({ id: message.id, domPosition: message.domPosition ?? index })));
+    }, {recipientId, mapping: messages.map((message, index) => ({ id: message.id, domPosition: message.domPosition ?? index }))});
     if (!marked) throw Object.assign(new Error('消息列表正在更新，未使用过期快照。'), { code: 'CHAT_SNAPSHOT_CHANGED' });
   }
   readConversation(recipientId, { allowed = false, signal, refresh = false, weak = false, backgroundOnly = false } = {}) {
@@ -1363,7 +1517,7 @@ export class ChatBrowser {
         raw = await this.stableConversation(page, contact, signal, { weak });
         if (!(weak ? sameWeakConversation(raw, contact) : sameConversationIdentity(raw, contact))) throw new Error('读取前会话身份发生变化。');
         messages = this.publicMessages(recipientId, raw.messages);
-        try { await this.markMessages(page, messages); break; }
+        try { await this.markMessages(page, messages, recipientId); break; }
         catch (error) { if (error.code !== 'CHAT_SNAPSHOT_CHANGED' || attempt === 1) throw error; }
       }
       const { avatar, nativeId: _nativeId, identityKey: _identityKey, profileUrl: _profileUrl, identityConflict: _identityConflict, ...publicContact } = contact;
@@ -1415,9 +1569,8 @@ export class ChatBrowser {
       if (!['emoji', 'image', 'shared-work'].includes(message.media.type)) throw mediaUnavailable('指定消息没有可采集的画面。');
       if (message.media.type === 'image' && message.media.imageReady !== true) throw mediaUnavailable('这条图片未加载完整。');
       await this.markMessages(page, messages);
-      const visualSelector = message.media.inline ? '[class*="MessageItemTextcontainer"],[data-e2e="message-text"]' : '.MessageItemEmojiemojiBox,.MessageItemShareAwemecontainer,[class*="MessageItemImagecontainer"],[class*="MessageItemImageimageBox"],[class*="MessageItemImageImageBox"],[data-e2e="message-image"],[data-e2e="message-emoji"],[data-e2e="message-sticker"],[class*="MessageItemSticker"],[data-e2e="shared-video-card"]';
-      const quoteSelector = '[data-e2e="message-quote"],[data-e2e="message-reply-preview"],[class*="MessageItemReply"],[class*="MessageItemQuote"],[class*="QuoteMessage"]';
-      const frame = page.locator(`[data-e2e="im-dialog"] [data-deepseek-message-id="${messageId}"]`).locator(`:is(${visualSelector}):not(:is(${quoteSelector}) *)`);
+      const visualSelector = message.media.inline ? '[class*="MessageItemTextcontainer"],[data-e2e="message-text"]' : '.MessageItemEmojiemojiBox,[class*="MessageItemImagecontainer"],[class*="MessageItemImageimageBox"],[class*="MessageItemImageImageBox"],[data-e2e="message-image"],[data-e2e="message-emoji"],[data-e2e="message-sticker"],[class*="MessageItemSticker"],' + sharedCard;
+      const frame = page.locator('[data-e2e="im-dialog"]:visible').locator(attachmentSelector(messageId, visualSelector));
       if (await frame.count() !== 1) throw mediaUnavailable('没有唯一的指定消息画面。');
       const current = await page.evaluate(readChatIdentityDom);
       const protectedScreen = await page.evaluate(readChatBlockers);
@@ -1571,7 +1724,7 @@ export class ChatBrowser {
       const message = copies[0], linked = linkedSharedVideo(message, flags);
       if (linked) return linked;
       await replica.markMessages(page, messages);
-      const card = page.locator(`[data-e2e="im-dialog"] ${message.media.safeOpenSelector}`);
+      const card = page.locator('[data-e2e="im-dialog"]:visible').locator(message.media.safeOpenSelector);
       if (await card.count() !== 1) throw new Error('没有唯一的指定分享卡片。');
       const beforeUrl = new URL(page.url());
       const beforeId = /^\/video\/(\d+)\/?$/.exec(beforeUrl.pathname)?.[1] || beforeUrl.searchParams.get('modal_id') || null;
@@ -1648,11 +1801,11 @@ export class ChatBrowser {
         const watermark = { content: expected, chronology: expectedMessageEvidence?.chronology ?? initial.raw.chronology, latestEndVerified: expectedMessageEvidence?.latestEndVerified ?? initialWatermark.latestEndVerified, unknownPrefix: expectedMessageEvidence?.unknownPrefix ?? (expectedMessageEvidence === undefined ? initialWatermark.unknownPrefix : undefined) };
         const currentContext = async () => { await authorized('monitor'); await this.verifyContactBinding(page, contact, expectedContact, weak); const value = await read(); if (!compareMessageWatermark(watermark, value.messages, value.raw).matches) throw new Error('图片准备期间消息已变化。'); return value; };
         if (!compareMessageWatermark(watermark, initial.messages, initial.raw).matches) return unsent('CHAT_WATERMARK_CHANGED');
-        const editor = page.locator('[data-e2e="im-dialog"] [data-e2e="msg-input"] [contenteditable=true]');
+        const editor = page.locator('[data-e2e="im-dialog"]:visible [data-e2e="msg-input"] [contenteditable=true]');
         if (await editor.count() !== 1 || readableDraft(await editor.innerText()) || await editor.locator('img,video,audio,[data-slate-void=true]').count() || await page.locator('.MsgInputSendFileModalbox').count()) return unsent('CHAT_USER_DRAFT_PRESENT');
         const contract = await page.evaluate(readUploadStagingContractDom);
         if (typeof contract !== 'string' || hash(contract) !== this.uploadContractHash) return unsent('CHAT_UPLOAD_CONTRACT_UNSUPPORTED');
-        const input = page.locator('[data-e2e="im-dialog"] [data-e2e="msg-input"] input[type=file][multiple]');
+        const input = page.locator('[data-e2e="im-dialog"]:visible [data-e2e="msg-input"] input[type=file][multiple]');
         if (await input.count() !== 1) return unsent('CHAT_UPLOAD_INPUT_UNAVAILABLE');
         await currentContext();
         stage = 'stage-file';
@@ -1737,9 +1890,11 @@ export class ChatBrowser {
       const sameWatermark = (messages, raw) => { const result = compareMessageWatermark(expectedWatermark, messages, raw); guardDiagnostic = result.diagnostic; return result.matches; };
       if (!Array.isArray(expected) || expected.some(id => typeof id !== 'string') || !Array.isArray(expectedContent) || JSON.stringify(expectedContent.map(item => item?.id)) !== JSON.stringify(expected) || !sameWatermark(initialMessages, before)) return { confirmed: false, deliveryUncertain: false, reason: '私信水位或内容已变化，未填写或发送回复。' };
       const receipt = { conversation: { id: contact.id, displayName: contact.displayName }, contact: { id: contact.id, name: contact.displayName } };
-      const editor = page.locator('[data-e2e="im-dialog"] [data-e2e="msg-input"] [contenteditable="true"]');
+      const editor = page.locator('[data-e2e="im-dialog"]:visible [data-e2e="msg-input"] [contenteditable="true"]');
       if (await editor.count() !== 1) throw new Error('没有唯一的私信文字输入框。');
-      if (readableDraft(await editor.innerText()) || await editor.locator('img,video,audio,[data-slate-void="true"]').count()) throw new Error('当前会话已有草稿，已停止发送以保留原内容。');
+      if (readableDraft(await editor.innerText()) || await editor.locator('img,video,audio,[data-slate-void="true"]').count()) {
+        return { ...receipt, confirmed: false, deliveryUncertain: false, failureStage: 'fill', failureCode: 'CHAT_USER_DRAFT_PRESENT', reason: '当前会话已有草稿，保留原内容，未发送。' };
+      }
       let clicked = false, monitoring = false, monitor, polling, releaseDispatch, failureStage = 'fill', precheckFailureCode;
       const witnessId = `chat-${hash(`${recipientId}:${Date.now()}:${Math.random()}`)}`;
       try {
@@ -1753,7 +1908,7 @@ export class ChatBrowser {
         const readyMessages = this.publicMessages(recipientId, ready.messages);
         if (!sameWatermark(readyMessages, ready)) throw new Error('填写回复期间私信水位或内容发生变化，未点击发送。');
         failureStage = 'button';
-        const targetPage = page.locator('[data-e2e="im-dialog"]').locator('[class*="StackLayoutpagespageRoot"],[data-e2e="chat-page"]').filter({ has: page.locator('[data-e2e="msg-input"] [contenteditable="true"]') });
+        const targetPage = page.locator('[data-e2e="im-dialog"]:visible').locator('[class*="StackLayoutpagespageRoot"],[data-e2e="chat-page"]').filter({ has: page.locator('[data-e2e="msg-input"] [contenteditable="true"]') });
         if (await targetPage.count() !== 1) throw new Error('指定会话输入区域不唯一，未点击发送。');
         const sendMarker = targetPage.locator('.e2e-send-msg-btn,[data-e2e="send-msg-btn"]');
         if (await sendMarker.count() !== 1) throw new Error('没有唯一的指定会话发送按钮。');
@@ -1779,23 +1934,23 @@ export class ChatBrowser {
           }
           const own = (value, key) => value && typeof value === 'object' ? Object.getOwnPropertyDescriptor(value, key)?.value : undefined;
           const groupPrototypeIdentity = value => {
-              if (!value || typeof value !== 'object' || Array.isArray(value)) return { id: null, shortId: null, conflict: false, signature: 'absent' };
-              const prototype = Object.getPrototypeOf(value), result = { id: null, shortId: null, conflict: false };
-              const shape = descriptor => !descriptor ? ['absent'] : !Object.hasOwn(descriptor, 'value') ? ['accessor'] : ['data', typeof descriptor.value, typeof descriptor.value === 'string' || Number.isSafeInteger(descriptor.value) ? String(descriptor.value) : null];
-              const signatures = ['conversationId', 'conversationShortId', 'groupId', 'id', 'shortId', 'conversationType', 'type'].map(key => shape(Object.getOwnPropertyDescriptor(value, key)));
-              for (const key of ['id', 'shortId']) {
-                const ownDescriptor = Object.getOwnPropertyDescriptor(value, key), descriptor = prototype && Object.getOwnPropertyDescriptor(prototype, key);
-                signatures.push(shape(descriptor));
-                if (ownDescriptor && !Object.hasOwn(ownDescriptor, 'value')) result.conflict = true;
-                if (!descriptor) continue;
-                if (!Object.hasOwn(descriptor, 'value') || typeof descriptor.value !== 'string' || !/^\d{1,64}$/.test(descriptor.value)) { result.conflict = true; continue; }
-                if (ownDescriptor && (!Object.hasOwn(ownDescriptor, 'value') || ownDescriptor.value !== descriptor.value)) { result.conflict = true; continue; }
-                if (result[key] && result[key] !== descriptor.value) result.conflict = true;
-      result[key] = descriptor.value;
-              }
-              result.signature = JSON.stringify([result.id, result.shortId, result.conflict, signatures]);
-              return result;
-            };
+            if (!value || typeof value !== 'object' || Array.isArray(value)) return { id: null, shortId: null, conflict: false, signature: 'absent' };
+            const prototype = Object.getPrototypeOf(value), result = { id: null, shortId: null, conflict: false };
+            const shape = descriptor => !descriptor ? ['absent'] : !Object.hasOwn(descriptor, 'value') ? ['accessor'] : ['data', typeof descriptor.value, typeof descriptor.value === 'string' || Number.isSafeInteger(descriptor.value) ? String(descriptor.value) : null];
+            const signatures = ['conversationId', 'conversationShortId', 'groupId', 'id', 'shortId', 'conversationType', 'type'].map(key => shape(Object.getOwnPropertyDescriptor(value, key)));
+            for (const [key, aliases] of [['id', ['id', 'conversationId']], ['shortId', ['shortId', 'conversationShortId']]]) for (const alias of aliases) {
+              const ownDescriptor = Object.getOwnPropertyDescriptor(value, alias), descriptor = prototype && Object.getOwnPropertyDescriptor(prototype, alias);
+              signatures.push(shape(descriptor));
+              if (ownDescriptor && !Object.hasOwn(ownDescriptor, 'value')) result.conflict = true;
+              if (!descriptor) continue;
+              if (!Object.hasOwn(descriptor, 'value') || typeof descriptor.value !== 'string' || !/^\d{1,64}$/.test(descriptor.value)) { result.conflict = true; continue; }
+              if (ownDescriptor && (!Object.hasOwn(ownDescriptor, 'value') || ownDescriptor.value !== descriptor.value)) { result.conflict = true; continue; }
+              if (result[key] && result[key] !== descriptor.value) result.conflict = true;
+              result[key] = descriptor.value;
+            }
+            result.signature = JSON.stringify([result.id, result.shortId, result.conflict, signatures]);
+            return result;
+          };
           const groupRowConversations = row => {
               const values = [], seen = new Set();
               const visit = (props, depth) => {
@@ -1826,7 +1981,17 @@ export class ChatBrowser {
             if (headers.length !== 1) return null;
             const header = headers[0], keys = Object.getOwnPropertyNames(header).filter(key => key.startsWith('__reactProps$'));
             if (keys.length !== 1) return null;
-            const props = own(header, keys[0]), children = own(props, 'children'), conversation = own(own(Array.isArray(children) ? own(children, '0') : children, 'props'), 'conversation');
+            const headerModel = props => {
+              const children = own(props, 'children');
+              const child = own(Array.isArray(children) ? own(children, '0') : children, 'props');
+              const models = new Set();
+              for (const source of [child, props]) for (const key of ['conversation', 'conversationInfo', 'conversationData']) {
+                const value = own(source, key);
+                if (value && typeof value === 'object' && !Array.isArray(value)) models.add(value);
+              }
+              return models.size > 1 ? false : [...models][0];
+            };
+            const conversation = headerModel(own(header, keys[0]));
             const current = groupPrototypeIdentity(conversation);
             if (current.conflict || !current.id && !current.shortId) return null;
             const dialog = scope.closest('[data-e2e="im-dialog"]');
